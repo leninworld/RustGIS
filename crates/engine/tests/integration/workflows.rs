@@ -4,7 +4,7 @@
 //!
 //! The data is made here, small enough that the whole file runs in well under a second.
 
-use rustgis_engine::data::{Dataset, Value as Field, io};
+use rustgis_engine::data::{Dataset, Value as Field, error::ErrorCode, io};
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -696,6 +696,50 @@ fn a_bad_input_stops_the_job_and_leaves_the_data_untouched() {
     let err = s.run("layer.addDataBytes", &json!({"fileName": "broken.csv", "data": "//79/A=="})).unwrap_err();
     assert!(err.contains("broken.csv"), "the message names the file: {err}");
     assert_eq!(strip(serde_json::to_value(&s.project).unwrap()), strip(with_model));
+}
+
+/// Model wrappers keep a tool's typed failure at the front, while an ordinary model still runs.
+#[test]
+fn model_steps_and_graph_keep_typed_tool_errors() {
+    let points = json!({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"value": 1}, "geometry": {"type": "Point", "coordinates": [-1, -1]}},
+        {"type": "Feature", "properties": {"value": 2}, "geometry": {"type": "Point", "coordinates": [1, 1]}}
+    ]})
+    .to_string();
+    let step = |pixel_size| {
+        json!({"tool": "idwInterpolation", "params": {
+            "input": "Points", "field": "value", "pixelSize": pixel_size, "output": "Surface"
+        }})
+    };
+    let graph = |pixel_size| {
+        json!({"nodes": [
+            {"id": "input", "kind": "input", "layer": "Points"},
+            {"id": "idw", "kind": "tool", "tool": "idwInterpolation", "params": {"field": "value", "pixelSize": pixel_size}},
+            {"id": "output", "kind": "output", "name": "Surface"}
+        ], "edges": [
+            {"from": "input", "fromPort": "out", "to": "idw", "toPort": "input"},
+            {"from": "idw", "fromPort": "out", "to": "output", "toPort": "in"}
+        ]})
+    };
+
+    for (name, mut definition, context) in [
+        ("Steps", json!({"steps": [step(0.00001)]}), "step 1 (idwInterpolation)"),
+        ("Graph", json!({"graph": graph(0.00001)}), "IDW Interpolation"),
+    ] {
+        let mut s = Session::new(Project::new(name));
+        s.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
+        definition["name"] = json!(name);
+        s.run("model.new", &definition).unwrap();
+        let error = s.run("model.run", &json!({"name": name})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::MemoryBudgetExceeded), "{error}");
+        assert!(error.contains(context), "{error}");
+    }
+
+    let mut accepted = Session::new(Project::new("Accepted"));
+    accepted.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
+    accepted.run("model.new", &json!({"name": "Accepted", "steps": [step(0.5)]})).unwrap();
+    accepted.run("model.run", &json!({"name": "Accepted"})).unwrap();
+    assert!(accepted.map().layer_by_name("Surface").is_some());
 }
 
 /// The Census files the nightly build downloads (see `.github/workflows/nightly.yml`), in the folder
