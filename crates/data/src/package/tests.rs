@@ -993,8 +993,8 @@ fn every_folder_that_couldn_t_be_removed_is_counted() {
 #[test]
 fn a_file_no_reader_opens_is_unrecognised() {
     let gone = Path::new("/nowhere/a.e00");
-    assert!(matches!(judge("a", "e00", &HashSet::new(), gone), Judged::Unrecognised));
-    assert!(matches!(judge("a", "txt", &HashSet::new(), gone), Judged::Text));
+    assert!(matches!(judge("a", "e00", &HashSet::new(), &[], gone), Judged::Unrecognised));
+    assert!(matches!(judge("a", "txt", &HashSet::new(), &[], gone), Judged::Text));
 }
 
 #[test]
@@ -1002,6 +1002,30 @@ fn a_raster_read_through_gdal_is_a_dataset_and_a_picture_without_a_world_file_is
     let dir = folder_of(&["p30/elevation.img", "p30/elevation.rrd", "p30/scan.jp2", "p30/photo.png", "p30/photo.txt"]);
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/elevation.img"), PathBuf::from("p30/scan.jp2")]);
+}
+
+#[test]
+fn a_folder_of_pictures_with_mixed_case_world_files_is_listed_once() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    // Put the fixture on the repository's file system: macOS's usual temporary folder ignores
+    // case, where `.Pgw` can be opened directly as `.pgw` and no fallback listing is needed.
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let pictures = dir.path().join("p30");
+    fs::create_dir(&pictures).unwrap();
+    for name in ["a", "b", "c"] {
+        image::RgbImage::new(4, 4).save(pictures.join(format!("{name}.png"))).unwrap();
+        fs::write(pictures.join(format!("{name}.Pgw")), "0.5\n0\n0\n-0.5\n10.25\n49.75\n").unwrap();
+        fs::write(pictures.join(format!("{name}.prj")), WGS84).unwrap();
+    }
+    if pictures.join("a.pgw").exists() {
+        return;
+    }
+
+    crate::raster::world::take_mixed_case_listings();
+    let mut found = contents(dir.path()).unwrap().items;
+    found.sort();
+    assert_eq!(found, [PathBuf::from("p30/a.png"), PathBuf::from("p30/b.png"), PathBuf::from("p30/c.png")]);
+    assert_eq!(crate::raster::world::take_mixed_case_listings(), 0, "the pictures' folder was listed again");
 }
 
 #[test]

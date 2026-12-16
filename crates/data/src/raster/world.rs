@@ -87,6 +87,16 @@ pub fn names(path: &Path) -> Vec<PathBuf> {
 /// The most entries of a folder looked through for a world file named in mixed case.
 const MAX_LISTED: usize = 100_000;
 
+#[cfg(test)]
+thread_local! {
+    static MIXED_CASE_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_mixed_case_listings() -> usize {
+    MIXED_CASE_LISTINGS.with(|listed| listed.replace(0))
+}
+
 /// The world file beside `path`, if there is one: its path and what reading it gave. Each name
 /// there is tried in turn ([`names`]), so a stray empty `.tfw` doesn't hide a good `.wld`; when
 /// none can be read, the first one's reason is given. When no name is there as written, the
@@ -95,6 +105,16 @@ const MAX_LISTED: usize = 100_000;
 /// gave, even when one tried before it can be read: the read it is for stops
 /// ([`crate::open_guard::check`], #4005).
 pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
+    beside_with(path, || in_any_case(path))
+}
+
+/// [`beside`] using the names already listed from `path`'s folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn beside_among<'a>(path: &Path, candidates: impl IntoIterator<Item = &'a str>) -> Option<(PathBuf, Result<WorldFile, String>)> {
+    beside_with(path, || in_any_case_among(path, candidates))
+}
+
+fn beside_with(path: &Path, mixed_case: impl FnOnce() -> Vec<(PathBuf, u64)>) -> Option<(PathBuf, Result<WorldFile, String>)> {
     let mut there: Vec<(PathBuf, u64)> = names(path)
         .into_iter()
         .filter_map(|p| match std::fs::metadata(&p) {
@@ -103,7 +123,7 @@ pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
         })
         .collect();
     if there.is_empty() {
-        there = in_any_case(path);
+        there = mixed_case();
     }
     // One the run's guard refuses is the one found, whatever its size, even if another beside it,
     // tried before it, can be read: the read it is for stops, saying why (#4005).
@@ -136,6 +156,8 @@ pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
 /// World files beside `path` whose names match [`names`] in any case, in that order: looked for in
 /// its folder, at most [`MAX_LISTED`] entries of it.
 fn in_any_case(path: &Path) -> Vec<(PathBuf, u64)> {
+    #[cfg(test)]
+    MIXED_CASE_LISTINGS.with(|listed| listed.set(listed.get() + 1));
     let wanted: Vec<String> =
         names(path).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).map(str::to_ascii_lowercase).collect();
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -155,6 +177,26 @@ fn in_any_case(path: &Path) -> Vec<(PathBuf, u64)> {
     found.into_iter().map(|(_, p, len)| (p, len)).collect()
 }
 
+/// [`in_any_case`] among names its caller has already read from the folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn in_any_case_among<'a>(path: &Path, candidates: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, u64)> {
+    let wanted: Vec<String> =
+        names(path).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).map(str::to_ascii_lowercase).collect();
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut found: Vec<(usize, PathBuf, u64)> = candidates
+        .into_iter()
+        .filter_map(|name| {
+            let at = wanted.iter().position(|w| name.to_ascii_lowercase() == *w)?;
+            let path = dir.join(name);
+            // Follow a link as [`in_any_case`] does, then let the open guard check its target.
+            let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+            Some((at, path, meta.len()))
+        })
+        .collect();
+    found.sort_by_key(|(at, ..)| *at);
+    found.into_iter().map(|(_, p, len)| (p, len)).collect()
+}
+
 /// Whether the picture at `path` is placed by a world file: one beside it can be read, a `.prj`
 /// beside it says a coordinate system RustGIS uses, and together they lay the picture (its size
 /// read from its header, not its pixels) somewhere on Earth. A JPEG so placed opens as a raster,
@@ -163,6 +205,16 @@ fn in_any_case(path: &Path) -> Vec<(PathBuf, u64)> {
 /// refuses beside a world file that can be read, counts as placing it, so the raster read that
 /// follows stops with the refusal (#4005).
 pub fn places(path: &Path) -> bool {
+    places_with(path, || beside(path))
+}
+
+/// [`places`] using the names already listed from `path`'s folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn places_among<'a>(path: &Path, candidates: impl IntoIterator<Item = &'a str>) -> bool {
+    places_with(path, || beside_among(path, candidates))
+}
+
+fn places_with(path: &Path, beside: impl FnOnce() -> Option<(PathBuf, Result<WorldFile, String>)>) -> bool {
     // Only a regular file's header is read: a FIFO or a device named like a picture isn't opened.
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
@@ -173,7 +225,7 @@ pub fn places(path: &Path) -> bool {
     }
     // A world file or `.prj` the run's guard refuses counts as placing it: the raster read that
     // follows stops, saying why, rather than the picture opening as a photo (#4005).
-    let wf = match beside(path) {
+    let wf = match beside() {
         Some((_, Ok(wf))) => wf,
         Some((found, Err(_))) => return crate::open_guard::check(&found).is_err(),
         None => return false,

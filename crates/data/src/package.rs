@@ -1473,8 +1473,9 @@ fn walk_files(
         if file.starts_with('.') {
             let lowered = file.to_lowercase();
             let (stem, ext) = lowered.rsplit_once('.').unwrap_or((&lowered, ""));
-            let data =
-                *kind == Kind::File && file != MARKER && matches!(judge(stem, ext, &beside, &path.join(file)), Judged::Data | Judged::Text);
+            let data = *kind == Kind::File
+                && file != MARKER
+                && matches!(judge(stem, ext, &beside, entries, &path.join(file)), Judged::Data | Judged::Text);
             if data {
                 *left.entry(LeftOut::Unrecognised).or_default() += 1;
             }
@@ -1494,7 +1495,7 @@ fn walk_files(
             *left.entry(kind).or_default() += 1;
             continue;
         }
-        match judge(stem, ext, &beside, &path.join(file)) {
+        match judge(stem, ext, &beside, entries, &path.join(file)) {
             Judged::Data => {
                 items.push(relative.join(file));
                 datasets.insert(stem.to_string());
@@ -1543,7 +1544,7 @@ enum Judged {
 }
 
 /// What a file of lowercase `stem` and `ext`, among the lowercase names `beside`, is ([`Judged`]).
-fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged {
+fn judge(stem: &str, ext: &str, beside: &HashSet<String>, listed: &[(String, Kind)], path: &Path) -> Judged {
     let data = |yes: bool| if yes { Judged::Data } else { Judged::Passed };
     // Metadata and notes, which packages hold beside their data, and a raster's or a dataset's
     // companions: its overviews, world file, coordinate system, header, code page, spatial index
@@ -1591,7 +1592,7 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
         // for among the names there first, so a folder of photos isn't listed again for each.
         let world = crate::raster::world::names(Path::new(&format!("{stem}.{ext}")));
         let named = world.iter().any(|w| beside.contains(&w.to_string_lossy().to_lowercase()));
-        return data(named && crate::raster::world::places(path));
+        return data(named && crate::raster::world::places_among(path, listed.iter().map(|(name, _)| name.as_str())));
     }
     let name = format!("x.{ext}");
     let read = crate::formats::by_extension(ext).is_some()
