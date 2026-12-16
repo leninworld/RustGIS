@@ -16,6 +16,8 @@
 //! `.tif`, `.jgw` for `.jpg`, `.pgw` for `.png`), the extension and a `w` (`.tifw`, `.jpgw`), or
 //! `.wld`.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// A world file is six numbers: a larger file isn't one.
@@ -84,15 +86,52 @@ pub fn names(path: &Path) -> Vec<PathBuf> {
     out.into_iter().map(|e| path.with_extension(e)).collect()
 }
 
-/// The most entries of a folder looked through for a world file named in mixed case.
+/// The most folder entries considered when falling back to a world file named in mixed case.
+/// [`in_any_case`] stops its own folder listing here. The package walk still lists every entry,
+/// but only its first `MAX_LISTED` names are eligible for this mixed-case fallback.
 const MAX_LISTED: usize = 100_000;
 
-#[cfg(test)]
+/// Folder names indexed once in lowercase, retaining their original spelling and listing order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LowercaseNames<'a> {
+    names: HashMap<String, Vec<(usize, &'a str)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> LowercaseNames<'a> {
+    pub(crate) fn new(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut indexed: HashMap<String, Vec<(usize, &'a str)>> = HashMap::new();
+        for (position, name) in names.into_iter().enumerate() {
+            indexed.entry(name.to_ascii_lowercase()).or_default().push((position, name));
+        }
+        LowercaseNames { names: indexed }
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
+    fn matching(&self, wanted: &[String]) -> Vec<(usize, String)> {
+        wanted
+            .iter()
+            .enumerate()
+            .flat_map(|(at, wanted)| {
+                self.names
+                    .get(wanted)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |(position, name)| (*position < MAX_LISTED).then(|| (at, (*name).to_string())))
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "macos", target_os = "windows"))))]
 thread_local! {
     static MIXED_CASE_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(target_os = "macos", target_os = "windows"))))]
 pub(crate) fn take_mixed_case_listings() -> usize {
     MIXED_CASE_LISTINGS.with(|listed| listed.replace(0))
 }
@@ -110,7 +149,7 @@ pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
 
 /// [`beside`] using the names already listed from `path`'s folder.
 #[cfg(not(target_arch = "wasm32"))]
-fn beside_among<'a>(path: &Path, candidates: impl IntoIterator<Item = &'a str>) -> Option<(PathBuf, Result<WorldFile, String>)> {
+fn beside_among(path: &Path, candidates: &LowercaseNames<'_>) -> Option<(PathBuf, Result<WorldFile, String>)> {
     beside_with(path, || in_any_case_among(path, candidates))
 }
 
@@ -156,39 +195,46 @@ fn beside_with(path: &Path, mixed_case: impl FnOnce() -> Vec<(PathBuf, u64)>) ->
 /// World files beside `path` whose names match [`names`] in any case, in that order: looked for in
 /// its folder, at most [`MAX_LISTED`] entries of it.
 fn in_any_case(path: &Path) -> Vec<(PathBuf, u64)> {
-    #[cfg(test)]
+    #[cfg(all(test, not(any(target_os = "macos", target_os = "windows"))))]
     MIXED_CASE_LISTINGS.with(|listed| listed.set(listed.get() + 1));
-    let wanted: Vec<String> =
-        names(path).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).map(str::to_ascii_lowercase).collect();
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut found: Vec<(usize, PathBuf, u64)> = entries
-        .take(MAX_LISTED)
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let at = wanted.iter().position(|w| e.file_name().to_str().is_some_and(|n| n.to_ascii_lowercase() == *w))?;
-            // Through a link, as a name found as written is: one linked into a protected folder is
-            // then checked, not passed over (#4005).
-            let meta = std::fs::metadata(e.path()).ok().filter(std::fs::Metadata::is_file)?;
-            Some((at, e.path(), meta.len()))
-        })
-        .collect();
-    found.sort_by_key(|(at, ..)| *at);
-    found.into_iter().map(|(_, p, len)| (p, len)).collect()
+    in_any_case_with(path, |dir, wanted| {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        entries
+            .take(MAX_LISTED)
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                let lowercase = name.to_ascii_lowercase();
+                let at = wanted.iter().position(|wanted| lowercase == *wanted)?;
+                Some((at, name))
+            })
+            .collect()
+    })
 }
 
 /// [`in_any_case`] among names its caller has already read from the folder.
 #[cfg(not(target_arch = "wasm32"))]
-fn in_any_case_among<'a>(path: &Path, candidates: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, u64)> {
-    let wanted: Vec<String> =
-        names(path).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).map(str::to_ascii_lowercase).collect();
+fn in_any_case_among(path: &Path, candidates: &LowercaseNames<'_>) -> Vec<(PathBuf, u64)> {
+    in_any_case_with(path, |_, wanted| candidates.matching(wanted))
+}
+
+/// Mixed-case candidates supplied as their wanted-name position and original spelling. This
+/// keeps the wanted names, folder, metadata checks and result ordering shared between a direct
+/// folder listing and a package walk's lowercase index.
+fn in_any_case_with(path: &Path, candidates: impl FnOnce(&Path, &[String]) -> Vec<(usize, String)>) -> Vec<(PathBuf, u64)> {
+    let mut wanted = Vec::new();
+    for name in names(path).iter().filter_map(|p| p.file_name().and_then(|name| name.to_str())).map(str::to_ascii_lowercase) {
+        if !wanted.contains(&name) {
+            wanted.push(name);
+        }
+    }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut found: Vec<(usize, PathBuf, u64)> = candidates
+    let mut found: Vec<(usize, PathBuf, u64)> = candidates(dir, &wanted)
         .into_iter()
-        .filter_map(|name| {
-            let at = wanted.iter().position(|w| name.to_ascii_lowercase() == *w)?;
+        .filter_map(|(at, name)| {
             let path = dir.join(name);
-            // Follow a link as [`in_any_case`] does, then let the open guard check its target.
+            // Through a link, as a name found as written is: its target is checked later by the
+            // open guard rather than passed over (#4005).
             let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
             Some((at, path, meta.len()))
         })
@@ -210,7 +256,7 @@ pub fn places(path: &Path) -> bool {
 
 /// [`places`] using the names already listed from `path`'s folder.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn places_among<'a>(path: &Path, candidates: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn places_among(path: &Path, candidates: &LowercaseNames<'_>) -> bool {
     places_with(path, || beside_among(path, candidates))
 }
 
@@ -274,6 +320,19 @@ mod tests {
         assert_eq!(ext("a.jpeg"), ["jgw", "jpegw", "wld", "JGW", "JPEGW", "WLD"]);
         assert_eq!(ext("a.png")[0], "pgw");
         assert!(names(Path::new("noext")).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn listed_names_are_indexed_once_and_keep_the_mixed_case_limit() {
+        let indexed = LowercaseNames::new(["other.txt", "Scan.Tfw", "SCAN.WLD"]);
+        assert_eq!(
+            indexed.matching(&["scan.tfw".to_string(), "scan.wld".to_string()]),
+            [(0, "Scan.Tfw".to_string()), (1, "SCAN.WLD".to_string())]
+        );
+
+        let beyond_limit = LowercaseNames { names: HashMap::from([("scan.tfw".to_string(), vec![(MAX_LISTED, "Scan.Tfw")])]) };
+        assert!(beyond_limit.matching(&["scan.tfw".to_string()]).is_empty());
     }
 
     #[test]
