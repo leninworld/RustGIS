@@ -721,6 +721,7 @@ fn model_steps_and_graph_keep_typed_tool_errors() {
             {"from": "idw", "fromPort": "out", "to": "output", "toPort": "in"}
         ]})
     };
+    let layer_identities = |s: &Session| s.map().layers.iter().map(|layer| (layer.id, layer.dataset.name.clone())).collect::<Vec<_>>();
 
     for (name, mut definition, context) in [
         ("Steps", json!({"steps": [step(0.00001)]}), "step 1 (idwInterpolation)"),
@@ -730,16 +731,22 @@ fn model_steps_and_graph_keep_typed_tool_errors() {
         s.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
         definition["name"] = json!(name);
         s.run("model.new", &definition).unwrap();
+        let (layers_before, undo_before) = (layer_identities(&s), s.undo_depth());
         let error = s.run("model.run", &json!({"name": name})).unwrap_err();
         assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::MemoryBudgetExceeded), "{error}");
         assert!(error.contains(context), "{error}");
+        assert_eq!(layer_identities(&s), layers_before, "{name} refusal changed the layers");
+        assert_eq!(s.undo_depth(), undo_before, "{name} refusal added an undo step");
     }
 
-    let mut accepted = Session::new(Project::new("Accepted"));
-    accepted.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
-    accepted.run("model.new", &json!({"name": "Accepted", "steps": [step(0.5)]})).unwrap();
-    accepted.run("model.run", &json!({"name": "Accepted"})).unwrap();
-    assert!(accepted.map().layer_by_name("Surface").is_some());
+    for (name, mut definition) in [("Accepted steps", json!({"steps": [step(0.5)]})), ("Accepted graph", json!({"graph": graph(0.5)}))] {
+        let mut accepted = Session::new(Project::new(name));
+        accepted.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
+        definition["name"] = json!(name);
+        accepted.run("model.new", &definition).unwrap();
+        accepted.run("model.run", &json!({"name": name})).unwrap();
+        assert!(accepted.map().layer_by_name("Surface").is_some(), "{name}");
+    }
 }
 
 /// The Census files the nightly build downloads (see `.github/workflows/nightly.yml`), in the folder
