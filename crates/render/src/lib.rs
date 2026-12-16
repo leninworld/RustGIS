@@ -11479,24 +11479,30 @@ pub fn callout_to(l: &PlacedLabel) -> Option<[f32; 4]> {
 /// A callout's line, from its feature at `anchor` to the nearest edge of the text's boxes; none
 /// when the text covers the feature.
 fn callout_line(text: &[[f32; 4]], anchor: [f32; 2]) -> Option<[f32; 4]> {
-    if !anchor.iter().all(|v| v.is_finite()) {
+    let (length, to) = nearest_box_point(text, anchor, [0.0, 0.0])?;
+    (length >= 1.0).then_some([anchor[0], anchor[1], to[0], to[1]])
+}
+
+/// The nearest point on any valid box after moving every box by `offset`, and its distance from
+/// `anchor`.
+fn nearest_box_point(text: &[[f32; 4]], anchor: [f32; 2], offset: [f32; 2]) -> Option<(f32, [f32; 2])> {
+    if !anchor.iter().chain(offset.iter()).all(|v| v.is_finite()) {
         return None;
     }
-    let (length, line) = text
-        .iter()
+    text.iter()
         .filter(|e| e.iter().all(|v| v.is_finite()) && e[0] <= e[2] && e[1] <= e[3])
         .map(|e| {
+            let e = [e[0] + offset[0], e[1] + offset[1], e[2] + offset[0], e[3] + offset[1]];
             let to = [anchor[0].clamp(e[0], e[2]), anchor[1].clamp(e[1], e[3])];
-            ((to[0] - anchor[0]).hypot(to[1] - anchor[1]), [anchor[0], anchor[1], to[0], to[1]])
+            ((to[0] - anchor[0]).hypot(to[1] - anchor[1]), to)
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))?;
-    (length >= 1.0).then_some(line)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// Where a crowded label with a callout goes: the nearest free spot for its text's boxes, inside
-/// the view, whose line from its feature at `anchor` to the nearest edge of its text (`edges`,
-/// [`text_edges`]) is at most `reach` long (points), and which doesn't cover the feature. The
-/// offset that moves it there and that line (from, to), or none.
+/// the view, whose line from its feature at `anchor` to the nearest one of its text's boxes
+/// (`edges`, [`text_edges`]) is at most `reach` long (points), and which doesn't cover the feature.
+/// The offset that moves it there and that line (from, to), or none.
 #[expect(clippy::too_many_arguments, reason = "the boxes that collide and the edges its line ends at, besides where and how far it may go")]
 fn callout_spot(
     text: &[[f32; 4]],
@@ -11530,9 +11536,8 @@ fn callout_spot(
             if e[0] < 0.0 || e[1] < 0.0 || e[2] > w || e[3] > h {
                 continue;
             }
-            // The line ends at the text's nearest edge; text over the feature hides it.
-            let to = [anchor[0].clamp(e[0], e[2]), anchor[1].clamp(e[1], e[3])];
-            let len = (to[0] - anchor[0]).hypot(to[1] - anchor[1]);
+            // The line ends at the nearest box's edge; text over the feature hides it.
+            let Some((len, to)) = nearest_box_point(edges, anchor, [dx, dy]) else { continue };
             if len > reach || len < 1.0 || best.is_some_and(|b| len >= b.0) {
                 continue;
             }
@@ -13923,6 +13928,23 @@ mod tests {
 
         assert_eq!(callout_line(&[[10.0, 10.0, 20.0, 20.0]], [0.0, 15.0]), Some([0.0, 15.0, 10.0, 15.0]));
         assert!(callout_line(&[[10.0, 10.0, 20.0, 20.0]], [15.0, 15.0]).is_none());
+    }
+
+    /// A crowded turned label uses the same nearest box for its callout as a label whose place is
+    /// locked, even when the feature starts in an empty corner of the boxes' combined extent.
+    #[test]
+    fn callout_spot_and_line_agree_at_a_turned_labels_empty_extent_corner() {
+        let mut turned = label("Diagonal label", 100.0, None, 0.0);
+        turned.y = 100.0;
+        turned.angle = Some(std::f32::consts::FRAC_PI_4);
+        let boxes = text_edges(&turned);
+        let extent = boxes_extent(&boxes).unwrap();
+        let anchor = [extent[0], extent[3]];
+        assert!(!boxes.iter().any(|b| b[0] <= anchor[0] && anchor[0] <= b[2] && b[1] <= anchor[1] && anchor[1] <= b[3]));
+
+        let (dx, dy, line) = callout_spot(&boxes, &boxes, anchor, 200.0, |_| true, 500.0, 500.0, &mut 100_000).expect("a spot");
+        let moved = boxes.iter().map(|b| [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]).collect::<Vec<_>>();
+        assert_eq!(Some(line), callout_line(&moved, anchor));
     }
 
     /// Invalid boxes cannot reach `clamp`; valid boxes among them still supply the callout edge.
