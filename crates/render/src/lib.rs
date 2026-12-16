@@ -11479,12 +11479,18 @@ pub fn callout_to(l: &PlacedLabel) -> Option<[f32; 4]> {
 /// A callout's line, from its feature at `anchor` to the nearest edge of the text's boxes; none
 /// when the text covers the feature.
 fn callout_line(text: &[[f32; 4]], anchor: [f32; 2]) -> Option<[f32; 4]> {
-    let e = boxes_extent(text)?;
     if !anchor.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let to = [anchor[0].clamp(e[0], e[2]), anchor[1].clamp(e[1], e[3])];
-    ((to[0] - anchor[0]).hypot(to[1] - anchor[1]) >= 1.0).then_some([anchor[0], anchor[1], to[0], to[1]])
+    let (length, line) = text
+        .iter()
+        .filter(|e| e.iter().all(|v| v.is_finite()) && e[0] <= e[2] && e[1] <= e[3])
+        .map(|e| {
+            let to = [anchor[0].clamp(e[0], e[2]), anchor[1].clamp(e[1], e[3])];
+            ((to[0] - anchor[0]).hypot(to[1] - anchor[1]), [anchor[0], anchor[1], to[0], to[1]])
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    (length >= 1.0).then_some(line)
 }
 
 /// Where a crowded label with a callout goes: the nearest free spot for its text's boxes, inside
@@ -13895,6 +13901,39 @@ mod tests {
             glyphs: Vec::new(),
             background: None,
         }
+    }
+
+    /// A callout from an empty corner of a turned label's extent reaches the nearest one of its
+    /// boxes; one from inside a box is still hidden (#4705).
+    #[test]
+    fn a_callout_reaches_a_turned_label_from_an_empty_extent_corner() {
+        let mut turned = label("Diagonal label", 100.0, None, 0.0);
+        turned.y = 100.0;
+        turned.angle = Some(std::f32::consts::FRAC_PI_4);
+        let boxes = text_edges(&turned);
+        let extent = boxes_extent(&boxes).unwrap();
+        let anchor = [extent[0], extent[3]];
+        assert!(!boxes.iter().any(|b| b[0] <= anchor[0] && anchor[0] <= b[2] && b[1] <= anchor[1] && anchor[1] <= b[3]));
+        let line = callout_line(&boxes, anchor).expect("the corner is not covered by the label's boxes");
+        assert_eq!([line[0], line[1]], anchor);
+        assert!(boxes.iter().any(|b| b[0] <= line[2] && line[2] <= b[2] && b[1] <= line[3] && line[3] <= b[3]));
+        let distance = |b: &[f32; 4]| (anchor[0].clamp(b[0], b[2]) - anchor[0]).hypot(anchor[1].clamp(b[1], b[3]) - anchor[1]);
+        let nearest = boxes.iter().map(distance).min_by(f32::total_cmp).unwrap();
+        assert!(((line[2] - anchor[0]).hypot(line[3] - anchor[1]) - nearest).abs() < f32::EPSILON);
+
+        assert_eq!(callout_line(&[[10.0, 10.0, 20.0, 20.0]], [0.0, 15.0]), Some([0.0, 15.0, 10.0, 15.0]));
+        assert!(callout_line(&[[10.0, 10.0, 20.0, 20.0]], [15.0, 15.0]).is_none());
+    }
+
+    /// Invalid boxes cannot reach `clamp`; valid boxes among them still supply the callout edge.
+    #[test]
+    fn invalid_callout_boxes_do_not_panic() {
+        let invalid = [[f32::NAN, 10.0, 20.0, 20.0], [20.0, 10.0, 10.0, 20.0], [10.0, 20.0, 20.0, 10.0]];
+        let mut with_valid = invalid.to_vec();
+        with_valid.push([10.0, 10.0, 20.0, 20.0]);
+
+        assert_eq!(callout_line(&with_valid, [0.0, 15.0]), Some([0.0, 15.0, 10.0, 15.0]));
+        assert!(callout_line(&invalid, [0.0, 15.0]).is_none());
     }
 
     /// Labels under a layout grid's labels are left out (#3359), each layer id kept with its label;
