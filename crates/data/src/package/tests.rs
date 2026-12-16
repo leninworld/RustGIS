@@ -1007,6 +1007,40 @@ fn a_raster_read_through_gdal_is_a_dataset_and_a_picture_without_a_world_file_is
 
 #[test]
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_picture_with_an_uppercase_non_ascii_name_finds_its_world_file() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let pictures = dir.path().join("p30");
+    fs::create_dir(&pictures).unwrap();
+    image::RgbImage::new(4, 4).save(pictures.join("École.png")).unwrap();
+    fs::write(pictures.join("École.pgw"), "0.5\n0\n0\n-0.5\n10.25\n49.75\n").unwrap();
+    fs::write(pictures.join("École.prj"), WGS84).unwrap();
+
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.png")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_shapefile_with_an_uppercase_non_ascii_name_keeps_its_companions() {
+    let dir = folder_of(&["p30/École.shp", "p30/École.dbf", "p30/École.shx"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.shp")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn metadata_with_an_uppercase_non_ascii_name_stays_with_its_dataset() {
+    let dir = folder_of(&["p30/École.csv", "p30/École.csv.xml"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.csv")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn a_folder_of_pictures_with_mixed_case_world_files_is_listed_once() {
     const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
     // Put the fixture on the repository's file system; this test only runs on platforms whose

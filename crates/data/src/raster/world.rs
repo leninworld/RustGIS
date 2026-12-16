@@ -17,7 +17,7 @@
 //! `.wld`.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A world file is six numbers: a larger file isn't one.
@@ -91,24 +91,28 @@ pub fn names(path: &Path) -> Vec<PathBuf> {
 /// but only its first `MAX_LISTED` names are eligible for this mixed-case fallback.
 const MAX_LISTED: usize = 100_000;
 
-/// Folder names indexed once in lowercase, retaining their original spelling and listing order.
+/// Folder names indexed for ASCII-insensitive lookup, retaining their original spelling and
+/// listing order, and for Unicode-lowercase membership checks.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct LowercaseNames<'a> {
     names: HashMap<String, Vec<(usize, &'a str)>>,
+    contained: HashSet<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> LowercaseNames<'a> {
     pub(crate) fn new(names: impl IntoIterator<Item = &'a str>) -> Self {
         let mut indexed: HashMap<String, Vec<(usize, &'a str)>> = HashMap::new();
+        let mut contained = HashSet::new();
         for (position, name) in names.into_iter().enumerate() {
             indexed.entry(name.to_ascii_lowercase()).or_default().push((position, name));
+            contained.insert(name.to_lowercase());
         }
-        LowercaseNames { names: indexed }
+        LowercaseNames { names: indexed, contained }
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.names.contains_key(name)
+        self.contained.contains(name)
     }
 
     fn matching(&self, wanted: &[String]) -> Vec<(usize, String)> {
@@ -120,7 +124,8 @@ impl<'a> LowercaseNames<'a> {
                     .get(wanted)
                     .into_iter()
                     .flatten()
-                    .filter_map(move |(position, name)| (*position < MAX_LISTED).then(|| (at, (*name).to_string())))
+                    .filter(|(position, _)| *position < MAX_LISTED)
+                    .map(move |(_, name)| (at, (*name).to_string()))
             })
             .collect()
     }
@@ -326,12 +331,15 @@ mod tests {
     #[test]
     fn listed_names_are_indexed_once_and_keep_the_mixed_case_limit() {
         let indexed = LowercaseNames::new(["other.txt", "Scan.Tfw", "SCAN.WLD"]);
+        assert!(indexed.contains("scan.tfw"));
         assert_eq!(
             indexed.matching(&["scan.tfw".to_string(), "scan.wld".to_string()]),
             [(0, "Scan.Tfw".to_string()), (1, "SCAN.WLD".to_string())]
         );
+        assert!(LowercaseNames::new(["École.png"]).contains("école.png"));
 
-        let beyond_limit = LowercaseNames { names: HashMap::from([("scan.tfw".to_string(), vec![(MAX_LISTED, "Scan.Tfw")])]) };
+        let beyond_limit =
+            LowercaseNames { names: HashMap::from([("scan.tfw".to_string(), vec![(MAX_LISTED, "Scan.Tfw")])]), contained: HashSet::new() };
         assert!(beyond_limit.matching(&["scan.tfw".to_string()]).is_empty());
     }
 
