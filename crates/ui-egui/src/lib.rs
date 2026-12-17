@@ -5713,6 +5713,17 @@ impl RustGisApp {
         let _ = (params, key);
     }
 
+    /// Whether a recorded step names a DuckDB file in its `path` parameter.
+    fn records_duckdb_path(params: &Value) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return params.get("path").and_then(Value::as_str).is_some_and(rustgis_engine::data::source::duckdb::is_duckdb_name);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = params;
+            false
+        }
+    }
+
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
     /// panes and dialogs (`ui.*`), tasks themselves, or what only moves the view. A colour, outline
     /// or transparency set again on the same layer (dragged in its picker) updates the step it just
@@ -5757,9 +5768,7 @@ impl RustGisApp {
             Self::record_full_file_database(&mut again, "database");
             finished = again;
             (id, &finished)
-        } else if id == "layer.addData"
-            && params.get("path").and_then(Value::as_str).is_some_and(rustgis_engine::data::source::duckdb::is_duckdb_name)
-        {
+        } else if id == "layer.addData" && Self::records_duckdb_path(params) {
             // A DuckDB file added as data goes through the same database-table reader and its
             // layer keeps the full path. Other Add Data paths stay exactly as supplied.
             let mut again = params.clone();
