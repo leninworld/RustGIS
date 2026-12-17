@@ -5717,6 +5717,30 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
+        } else if id == "layer.addSql" && params.get("ran").is_some() {
+            // The SQL pane's result is used up when its layer is added. A replay runs the query
+            // again from the SQL and database kept in the step.
+            let mut again = params.clone();
+            if let Some(o) = again.as_object_mut() {
+                o.remove("ran");
+            }
+            // The layer keeps a file database as a full path; keep the same one in the step, so
+            // replaying from another working folder does not query another file.
+            // A connection string stays as given, so the secret check below still sees it; it is
+            // told apart without `database_param`, which would remember a password it holds.
+            #[cfg(not(target_arch = "wasm32"))]
+            if again.get("database").and_then(Value::as_str).is_some_and(|d| {
+                matches!(
+                    rustgis_engine::data::source::duckdb::Database::parse_secret(d).0,
+                    rustgis_engine::data::source::duckdb::Database::File(_)
+                )
+            }) && let Some(database) = rustgis_engine::cmd::layer::database_param(&again)
+                && let Some(o) = again.as_object_mut()
+            {
+                o.insert("database".into(), json!(database.label()));
+            }
+            finished = again;
+            (id, &finished)
         } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
             // A relief preset is named: a saved one lives in this app's preferences, and a
             // built-in one may change between versions. The step holds the settings it applied (those
@@ -11706,6 +11730,49 @@ mod record_tests {
                 [(id, json!({"layer": "Cities"}))]
             );
         }
+    }
+
+    /// The SQL pane's result is kept only until it is added, so its task step reruns the query
+    /// from the SQL and database rather than referring to that transient result (#4567).
+    #[test]
+    fn sql_pane_add_is_recorded_without_its_result() {
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.addSql", &json!({"sql": "SELECT 1", "database": "places.duckdb", "name": "Places", "ran": 7}), None);
+        let database = std::path::absolute("places.duckdb").unwrap_or_else(|_| "places.duckdb".into()).display().to_string();
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addSql", json!({"sql": "SELECT 1", "database": database, "name": "Places"}))]
+        );
+
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.addSql", &json!({"sql": "SELECT 2", "name": "Second", "ran": null}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addSql", json!({"sql": "SELECT 2", "name": "Second"}))]
+        );
+
+        app.ws.recording = Some(Vec::new());
+        app.record_step(
+            "layer.addSql",
+            &json!({"sql": "SELECT 3", "database": "postgres:host=x user=u password=y dbname=g", "name": "Third", "ran": 8}),
+            None,
+        );
+        assert!(app.ws.recording.as_deref().unwrap_or_default().is_empty());
+
+        app.ws.recording = Some(Vec::new());
+        app.record_step(
+            "layer.addSql",
+            &json!({"sql": "SELECT 4", "database": "postgres:host=x user=u dbname=g", "name": "Fourth", "ran": 9}),
+            None,
+        );
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addSql", json!({"sql": "SELECT 4", "database": "postgres:host=x user=u dbname=g", "name": "Fourth"}))]
+        );
     }
 
     /// Saved relief presets this version passes over (past the limit of 50, not an object) are
