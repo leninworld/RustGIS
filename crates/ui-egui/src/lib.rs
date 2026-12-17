@@ -5714,7 +5714,7 @@ impl RustGisApp {
     }
 
     /// Whether a recorded step names a DuckDB file in its `path` parameter.
-    fn records_duckdb_path(params: &Value) -> bool {
+    fn path_is_duckdb(params: &Value) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         return params.get("path").and_then(Value::as_str).is_some_and(rustgis_engine::data::source::duckdb::is_duckdb_name);
         #[cfg(target_arch = "wasm32")]
@@ -5768,10 +5768,10 @@ impl RustGisApp {
             Self::record_full_file_database(&mut again, "database");
             finished = again;
             (id, &finished)
-        } else if id == "layer.addData" && Self::records_duckdb_path(params) {
+        } else if id == "layer.addData" && Self::path_is_duckdb(params) {
             // A DuckDB file added as data goes through the same database-table reader and its
             // layer keeps the full path. Other Add Data paths stay exactly as supplied.
-            let mut again = params.clone();
+            let mut again = self.session.command_paths(id, params).into_owned();
             Self::record_full_file_database(&mut again, "path");
             finished = again;
             (id, &finished)
@@ -11845,6 +11845,17 @@ mod record_tests {
         app.ws.recording = Some(Vec::new());
         app.record_step("layer.addData", &json!({"path": "places.duckdb"}), None);
         let path = std::path::absolute("places.duckdb").unwrap_or_else(|_| "places.duckdb".into()).display().to_string();
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addData", json!({"path": path}))]
+        );
+
+        let project_folder = std::env::temp_dir().join("rustgis-recorded-add-data-project");
+        app.session.path = Some(project_folder.join("map.rgis"));
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.addData", &json!({"path": "project.ddb"}), None);
+        let path = project_folder.join("project.ddb").display().to_string();
         let steps = app.ws.recording.as_deref().unwrap_or_default();
         assert_eq!(
             steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
