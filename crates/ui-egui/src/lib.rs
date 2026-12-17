@@ -5691,25 +5691,26 @@ impl RustGisApp {
         result
     }
 
-    /// A DuckDB file named in a recorded step's `database`, as the full path the layer keeps. A
-    /// connection string stays as given, so the secret check still sees its original text; it is
+    /// A DuckDB file named by `key` in a recorded step, as the full path the layer keeps. A
+    /// connection string stays as given, so the secret check still sees it in the step; it is
     /// told apart without `database_param`, which would remember a password it holds.
-    fn record_full_file_database(params: &mut Value) {
+    fn record_full_file_database(params: &mut Value, key: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use rustgis_engine::data::source::duckdb::Database;
-            let Some(database) = params.get("database").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) else { return };
+            let Some(database) = params.get(key).and_then(Value::as_str).filter(|d| !d.trim().is_empty()) else { return };
             if !matches!(Database::parse_secret(database).0, Database::File(_)) {
                 return;
             }
-            if let Some(database) = rustgis_engine::cmd::layer::database_param(params)
+            let database_params = json!({"database": database});
+            if let Some(database) = rustgis_engine::cmd::layer::database_param(&database_params)
                 && let Some(o) = params.as_object_mut()
             {
-                o.insert("database".into(), json!(database.label()));
+                o.insert(key.into(), json!(database.label()));
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = params;
+        let _ = (params, key);
     }
 
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
@@ -5738,22 +5739,31 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
-        } else if id == "layer.addSql" && params.get("ran").is_some() {
+        } else if id == "layer.addSql" {
             // The SQL pane's result is used up when its layer is added. A replay runs the query
             // again from the SQL and database kept in the step.
             let mut again = params.clone();
             if let Some(o) = again.as_object_mut() {
                 o.remove("ran");
             }
-            Self::record_full_file_database(&mut again);
+            Self::record_full_file_database(&mut again, "database");
             finished = again;
             (id, &finished)
         } else if id == "layer.addDatabase" {
             // The layer keeps a file database as a full path; keep the same one in the step, so
             // replaying from another working folder does not query another file. A connection
-            // string stays as given, so the secret check below still sees its original text.
+            // string stays as given, so the secret check below still sees it in the step.
             let mut again = params.clone();
-            Self::record_full_file_database(&mut again);
+            Self::record_full_file_database(&mut again, "database");
+            finished = again;
+            (id, &finished)
+        } else if id == "layer.addData"
+            && params.get("path").and_then(Value::as_str).is_some_and(rustgis_engine::data::source::duckdb::is_duckdb_name)
+        {
+            // A DuckDB file added as data goes through the same database-table reader and its
+            // layer keeps the full path. Other Add Data paths stay exactly as supplied.
+            let mut again = params.clone();
+            Self::record_full_file_database(&mut again, "path");
             finished = again;
             (id, &finished)
         } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
@@ -11762,6 +11772,15 @@ mod record_tests {
         );
 
         app.ws.recording = Some(Vec::new());
+        app.record_step("layer.addSql", &json!({"sql": "SELECT 1", "database": "places.duckdb", "name": "Places"}), None);
+        let database = std::path::absolute("places.duckdb").unwrap_or_else(|_| "places.duckdb".into()).display().to_string();
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addSql", json!({"sql": "SELECT 1", "database": database, "name": "Places"}))]
+        );
+
+        app.ws.recording = Some(Vec::new());
         app.record_step("layer.addSql", &json!({"sql": "SELECT 2", "name": "Second", "ran": null}), None);
         let steps = app.ws.recording.as_deref().unwrap_or_default();
         assert_eq!(
@@ -11807,6 +11826,29 @@ mod record_tests {
         app.ws.recording = Some(Vec::new());
         app.record_step("layer.addDatabase", &json!({"database": "postgres:host=x user=u password=y dbname=g", "layer": "places"}), None);
         assert!(app.ws.recording.as_deref().unwrap_or_default().is_empty());
+    }
+
+    /// Add Data routes only DuckDB files through the database reader; those steps keep the same
+    /// full path as their layers, while other Add Data paths stay as supplied.
+    #[test]
+    fn add_data_duckdb_is_recorded_with_full_file_path() {
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.addData", &json!({"path": "places.duckdb"}), None);
+        let path = std::path::absolute("places.duckdb").unwrap_or_else(|_| "places.duckdb".into()).display().to_string();
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addData", json!({"path": path}))]
+        );
+
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.addData", &json!({"path": "places.db"}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.clone())).collect::<Vec<_>>(),
+            [("layer.addData", json!({"path": "places.db"}))]
+        );
     }
 
     /// Saved relief presets this version passes over (past the limit of 50, not an object) are
