@@ -32179,7 +32179,7 @@ fn ogc_group_supplied_responses_never_fetch_and_need_every_child() {
             ),
             (
                 "123456789012345678901234567890123456789012345678901234567890…: 1 display filter(s) can't be read on the reloaded fields, so they were removed: no field named 'name'",
-                None,
+                Some(rustgis_data::loss::LossCode::DroppedDisplayFilter),
             ),
         ]
     );
@@ -32208,10 +32208,62 @@ fn ogc_group_supplied_responses_never_fetch_and_need_every_child() {
         two_dropped_notices,
         vec![(
             "123456789012345678901234567890123456789012345678901234567890…: 2 display filter(s) can't be read on the reloaded fields, so they were removed: no field named 'name'",
-            None,
+            Some(rustgis_data::loss::LossCode::DroppedDisplayFilter),
         )]
     );
     assert_eq!(s.map().layer(places).unwrap().display_filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Readable"]);
+
+    // When several refreshed layers lose definition queries or display filters in the same
+    // refresh, each kind emits one counted notice naming the affected layers.
+    let routes = s.map().layer_by_name("Routes").unwrap().id;
+    let places_layer = s.map_mut().layer_mut(places).unwrap();
+    places_layer.name = "Places".into();
+    places_layer.definition_query = Some("name = 'Test Place'".into());
+    places_layer.display_filters =
+        [("Missing name", "name = 'Test Place'"), ("Still missing", "name IS NOT NULL"), ("Readable", "replacement = 'New'")]
+            .into_iter()
+            .map(|(name, where_)| rustgis_map::effects::DisplayFilter {
+                name: name.into(),
+                min_scale: None,
+                max_scale: None,
+                where_: where_.into(),
+            })
+            .collect();
+    let routes_layer = s.map_mut().layer_mut(routes).unwrap();
+    routes_layer.definition_query = Some("name = 'Test Route'".into());
+    routes_layer.display_filters = vec![rustgis_map::effects::DisplayFilter {
+        name: "Missing route name".into(),
+        min_scale: None,
+        max_scale: None,
+        where_: "name = 'Test Route'".into(),
+    }];
+    let lines_without_name = fixture_lines().replace(r#""name":"Test Route""#, r#""label":"Route 1""#);
+    p["responses"] = json!([{"url":points,"text":without_name},{"url":lines,"text":lines_without_name}]);
+    let multi_mark = s.notice_mark();
+    s.run("service.refresh", &p).unwrap();
+    let multi_notices: Vec<_> = s
+        .notices_since(multi_mark)
+        .iter()
+        .filter(|n| n.text.contains("definition quer") || n.text.contains("display filter"))
+        .map(|n| (n.text.as_str(), n.loss()))
+        .collect();
+    assert_eq!(
+        multi_notices,
+        vec![
+            (
+                "2 refreshed service layers had definition queries that can't be read on the reloaded fields, so they were removed: Places: no field named 'name', Routes: no field named 'name'",
+                Some(rustgis_data::loss::LossCode::AssumedNoQuery),
+            ),
+            (
+                "3 display filter(s) across 2 refreshed service layers can't be read on the reloaded fields, so they were removed: Places (2): no field named 'name', Routes (1): no field named 'name'",
+                Some(rustgis_data::loss::LossCode::DroppedDisplayFilter),
+            ),
+        ]
+    );
+    assert!(s.map().layer(places).unwrap().definition_query.is_none());
+    assert!(s.map().layer(routes).unwrap().definition_query.is_none());
+    assert_eq!(s.map().layer(places).unwrap().display_filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Readable"]);
+    assert!(s.map().layer(routes).unwrap().display_filters.is_empty());
     for id in ["service.import", "service.refresh", "service.groupPlan"] {
         assert!(s.registry.get(id).is_some_and(|c| c.effects.contains(crate::policy::Effect::Network)), "{id}");
     }

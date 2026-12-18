@@ -588,6 +588,14 @@ Elevation tiles that were asked for couldn't be read or were not heights, or hel
 
 **What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
 
+### `dropped.display-filter` { #dropped.display-filter }
+
+Display filters that could not be read on a layer's reloaded fields were removed.
+
+**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept.
+
+**What to do:** Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
