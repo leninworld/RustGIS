@@ -308,7 +308,7 @@ Choose a non-image grid to draw in map coordinates instead; its units are not gr
 metres. Choosing **No image** uses the first supported grid in this order: the target layer's
 supported projected EPSG grid; for a geographic layer, the map's supported projected EPSG grid
 other than Web Mercator; Web Mercator grid metres. The first two must be supported construction
-grids. A projected layer uses **Layer's own grid**. It has one grid unit per unit of the layer's
+grids. A projected layer held in a supported EPSG system uses **Layer's own grid**. It has one grid unit per unit of the layer's
 system, with y down (a grid x is the system's x and a grid y minus its y, whichever way its axes
 point). Shapes built in it are written in the layer's own coordinates as built, with no conversion.
 A geographic layer on a supported projected map other than Web Mercator uses **Map's grid**.
@@ -470,7 +470,7 @@ rules continue to apply. Box tools do not create annotation or class fields.
 
 The interactive tool uses the first supported grid in this order: the layer's projected grid; for
 a geographic layer, the map's projected EPSG grid other than Web Mercator; Web Mercator grid
-metres. These are **not ground metres**; angles run clockwise from grid east. See [Annotating an
+metres. These are **not ground metres**; angles run clockwise from positive grid x. See [Annotating an
 image](#annotating-an-image). A direct `edit.addBox` call without `box.frame` uses Web Mercator grid
 metres. `"frame": {"epsg": 32632}` builds in that system's own grid (the layer's own when it is held
 in it). Activating the interactive tool, including through `tool.set`, requires an
