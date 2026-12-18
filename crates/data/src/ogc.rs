@@ -5025,6 +5025,16 @@ impl Pages {
                             format!("the server's next links ran past {MAX_LINKED_PAGES} pages; the rest aren't read"),
                         ));
                     }
+                } else if !is_get_feature(&self.url)
+                    && page
+                        .get("links")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|links| links.iter().any(|link| link.get("rel").and_then(serde_json::Value::as_str) == Some("next")))
+                {
+                    linked_stop = Some(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedFeature,
+                        "a page's next link couldn't be followed; the rest aren't read",
+                    ));
                 }
                 next
             }
@@ -8474,6 +8484,85 @@ mod tests {
         assert_eq!(join_pages(url, single.clone(), 100, unasked), (single, None));
         let html_only = br#"{"type":"FeatureCollection","features":[],"links":[{"rel":"next","type":"text/html","href":"p2"}]}"#;
         assert_eq!(join_pages(url, html_only.to_vec(), 100, unasked), (html_only.to_vec(), None));
+    }
+
+    #[test]
+    fn linked_page_with_html_next_link_reports_dropped_features() {
+        let url = "https://api.example.org/collections/a/items";
+        let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
+        let later = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"text/html","href":"?page=3"}]}"#;
+        let mut calls = 0;
+        let (joined, note) = super::join_pages(url, 100, |_| {
+            calls += 1;
+            Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
+        })
+        .unwrap();
+        let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+        assert_eq!(joined["features"].as_array().unwrap().len(), 2);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            note.as_ref().map(|note| (note.loss, note.as_str())),
+            Some((Some(crate::loss::LossCode::DroppedFeature), "a page's next link couldn't be followed; the rest aren't read"))
+        );
+    }
+
+    #[test]
+    fn linked_page_with_non_http_next_link_reports_dropped_features() {
+        let url = "https://api.example.org/collections/a/items";
+        let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
+        let later = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"application/geo+json","href":"ftp://x/p3"}]}"#;
+        let mut calls = 0;
+        let (joined, note) = super::join_pages(url, 100, |_| {
+            calls += 1;
+            Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
+        })
+        .unwrap();
+        let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+        assert_eq!(joined["features"].as_array().unwrap().len(), 2);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            note.as_ref().map(|note| (note.loss, note.as_str())),
+            Some((Some(crate::loss::LossCode::DroppedFeature), "a page's next link couldn't be followed; the rest aren't read"))
+        );
+    }
+
+    #[test]
+    fn linked_page_without_next_relation_finishes_cleanly() {
+        let url = "https://api.example.org/collections/a/items";
+        let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
+        let later = br#"{"features":[{"id":2}],"links":[{"rel":"self","href":"?page=2"}]}"#;
+        let mut calls = 0;
+        let (joined, note) = super::join_pages(url, 100, |_| {
+            calls += 1;
+            Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
+        })
+        .unwrap();
+        let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+        assert_eq!(joined["features"].as_array().unwrap().len(), 2);
+        assert_eq!(calls, 2);
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn legacy_wfs_linked_page_with_html_next_keeps_short_read_note() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=1.1.0&REQUEST=GetFeature&MAXFEATURES=50000";
+        let first = br#"{"features":[{"id":1}],"totalFeatures":3,"links":[{"rel":"next","href":"?page=2"}]}"#;
+        let later = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"text/html","href":"?page=3"}]}"#;
+        let mut calls = 0;
+        let (joined, note) = super::join_pages(url, 100, |_| {
+            calls += 1;
+            Ok(if calls == 1 { first.to_vec() } else { later.to_vec() })
+        })
+        .unwrap();
+        let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+        assert_eq!(joined["features"].as_array().unwrap().len(), 2);
+        assert_eq!(calls, 2);
+        let note = note.unwrap();
+        assert_eq!(note.loss, None, "{note:?}");
+        assert_eq!(
+            note.as_str(),
+            "2 of 3 WFS features read: the server reported more features than it returned; the read may be incomplete"
+        );
     }
 
     /// The pages' features are joined as the server wrote them, not read into values and written
