@@ -3824,10 +3824,14 @@ pub fn max_decoded_bytes() -> usize {
 
 /// A feature collection page's JSON `next` link, resolved against the page's address.
 fn next_page(url: &str, page: &serde_json::Value) -> Option<String> {
-    let link = page.get("links")?.as_array()?.iter().find(|l| {
-        l.get("rel").and_then(|r| r.as_str()) == Some("next") && l.get("type").and_then(|t| t.as_str()).is_none_or(|t| t.contains("json"))
-    })?;
-    resolve(url, link.get("href")?.as_str()?)
+    page.get("links")?
+        .as_array()?
+        .iter()
+        .filter(|link| {
+            link.get("rel").and_then(|rel| rel.as_str()) == Some("next")
+                && link.get("type").and_then(|kind| kind.as_str()).is_none_or(|kind| kind.contains("json"))
+        })
+        .find_map(|link| resolve(url, link.get("href")?.as_str()?))
 }
 
 /// Whether an ArcGIS answer says it stopped at the server's record limit (`exceededTransferLimit`,
@@ -8524,6 +8528,30 @@ mod tests {
             note.as_ref().map(|note| (note.loss, note.as_str())),
             Some((Some(crate::loss::LossCode::DroppedFeature), "a page's next link couldn't be followed; the rest aren't read"))
         );
+    }
+
+    #[test]
+    fn linked_page_uses_later_usable_json_next_link() {
+        let url = "https://api.example.org/collections/a/items";
+        let first = br#"{"features":[{"id":1}],"links":[{"rel":"next","href":"?page=2"}]}"#;
+        let second = br#"{"features":[{"id":2}],"links":[{"rel":"next","type":"application/geo+json","href":"ftp://x/p3"},{"rel":"next","type":"application/geo+json","href":"?page=3"}]}"#;
+        let third = br#"{"features":[{"id":3}]}"#;
+        let mut calls = 0;
+        let (joined, note) = super::join_pages(url, 100, |next| {
+            calls += 1;
+            Ok(match next {
+                "https://api.example.org/collections/a/items" => first.to_vec(),
+                "https://api.example.org/collections/a/items?page=2" => second.to_vec(),
+                "https://api.example.org/collections/a/items?page=3" => third.to_vec(),
+                _ => return Err(format!("unexpected page: {next}")),
+            })
+        })
+        .unwrap();
+        let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+        let ids: Vec<_> = joined["features"].as_array().unwrap().iter().map(|feature| feature["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(calls, 3);
+        assert_eq!(note, None);
     }
 
     #[test]
