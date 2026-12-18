@@ -382,6 +382,8 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let mut p = json!({"layer":f.layer,"row":f.row,"kind":f.kind,"request":f.request});
         if let Some(image) = f.image {
             p["image"] = json!(image);
+        } else {
+            p["frame"] = json!(crate::annotation::layer_frame(app));
         }
         p
     });
@@ -578,6 +580,24 @@ mod tests {
         h.get_by_label("Convert Now").click();
         h.run();
         assert!(h.state().conversion.form.is_none());
+        assert_eq!(h.state().session.box_spec(id, 0).unwrap().frame, expected);
+    }
+
+    #[test]
+    fn shape_conversion_uses_the_maps_grid_for_a_geographic_layer() {
+        let expected = Frame { epsg: 31983, ..Frame::default() };
+        let b = BoxSpec { frame: expected.clone(), center: [500_000., -7_500_000.], width: 1_000., height: 1_000., angle: 0. };
+        let mut session = Session::new(Project::default());
+        session.map_mut().projection = rustgis_engine::map::Projection::from_code("EPSG:31983").unwrap();
+        let id = session.map_mut().add_dataset(Dataset::new("Imported", GeometryType::Polygon, vec![]));
+        session.active_layer = Some(id);
+        session.run("edit.enable", &json!({"on":true})).unwrap();
+        session.run("edit.addFeature", &json!({"geometry":rustgis_engine::data::io::geometry_to_geojson(&b.geometry().unwrap())})).unwrap();
+        let mut app = RustGisApp::new(session);
+        open(&mut app, &json!({"kind":"rotatedBox"})).unwrap();
+        let mut h = harness(app);
+        h.get_by_label("Convert Now").click();
+        h.run();
         assert_eq!(h.state().session.box_spec(id, 0).unwrap().frame, expected);
     }
 
