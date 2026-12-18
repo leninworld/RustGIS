@@ -32041,9 +32041,98 @@ fn ogc_group_supplied_responses_never_fetch_and_need_every_child() {
     assert!(s.run("service.import", &p).unwrap_err().contains("missing downloaded response"));
     assert!(s.map().layers.is_empty());
     p["responses"] = json!([{"url":points,"text":fixture_features()},{"url":lines,"text":fixture_lines()}]);
-    s.run("service.import", &p).unwrap();
+    let imported = s.run("service.import", &p).unwrap();
     assert_eq!(s.map().layers.len(), 2);
     assert_eq!(s.map().service_groups[0].children.len(), 2);
+    let places = s.map().layer_by_name("Places").unwrap().id;
+    let layer = s.map_mut().layer_mut(places).unwrap();
+    layer.definition_query = Some("name = 'Test Place'".into());
+    layer.display_filters = vec![rustgis_map::effects::DisplayFilter {
+        name: "Named".into(),
+        min_scale: None,
+        max_scale: None,
+        where_: "name = 'Test Place'".into(),
+    }];
+    p["group"] = imported["group"].clone();
+    let clean_mark = s.notice_mark();
+    s.run("service.refresh", &p).unwrap();
+    let clean_filter_notices: Vec<_> = s
+        .notices_since(clean_mark)
+        .iter()
+        .filter(|n| n.text.contains("definition query") || n.text.contains("display filter"))
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(clean_filter_notices, Vec::<&str>::new());
+
+    s.map_mut().layer_mut(places).unwrap().definition_query = Some("   ".into());
+    let blank_mark = s.notice_mark();
+    s.run("service.refresh", &p).unwrap();
+    let blank_query_notices: Vec<_> =
+        s.notices_since(blank_mark).iter().filter(|n| n.text.contains("definition query")).map(|n| (n.text.as_str(), n.loss())).collect();
+    assert_eq!(
+        blank_query_notices,
+        vec![(
+            "Places: its definition query can't be read on the reloaded fields, so it was removed: the expression is empty",
+            Some(rustgis_data::loss::LossCode::AssumedNoQuery),
+        )]
+    );
+    assert!(s.map().layer(places).unwrap().definition_query.is_none());
+
+    let layer = s.map_mut().layer_mut(places).unwrap();
+    layer.definition_query = Some("name = 'Test Place'".into());
+    layer.name = "1234567890123456789012345678901234567890123456789012345678901234567890".into();
+    let without_name = fixture_features().replace(r#""name":"Test Place""#, r#""replacement":"New""#);
+    p["responses"] = json!([{"url":points,"text":without_name},{"url":lines,"text":fixture_lines()}]);
+    let dropped_mark = s.notice_mark();
+    s.run("service.refresh", &p).unwrap();
+    let dropped_filter_notices: Vec<_> = s
+        .notices_since(dropped_mark)
+        .iter()
+        .filter(|n| n.text.contains("definition query") || n.text.contains("display filter"))
+        .map(|n| (n.text.as_str(), n.loss()))
+        .collect();
+    assert_eq!(
+        dropped_filter_notices,
+        vec![
+            (
+                "123456789012345678901234567890123456789012345678901234567890…: its definition query can't be read on the reloaded fields, so it was removed: no field named 'name'",
+                Some(rustgis_data::loss::LossCode::AssumedNoQuery),
+            ),
+            (
+                "123456789012345678901234567890123456789012345678901234567890…: 1 display filter(s) can't be read on the reloaded fields, so they were removed: no field named 'name'",
+                None,
+            ),
+        ]
+    );
+    assert!(s.map().layer(places).unwrap().definition_query.is_none());
+    assert!(s.map().layer(places).unwrap().display_filters.is_empty());
+
+    s.map_mut().layer_mut(places).unwrap().display_filters =
+        [("Missing name", "name = 'Test Place'"), ("Still missing name", "name IS NOT NULL"), ("Readable", "replacement = 'New'")]
+            .into_iter()
+            .map(|(name, where_)| rustgis_map::effects::DisplayFilter {
+                name: name.into(),
+                min_scale: None,
+                max_scale: None,
+                where_: where_.into(),
+            })
+            .collect();
+    let two_dropped_mark = s.notice_mark();
+    s.run("service.refresh", &p).unwrap();
+    let two_dropped_notices: Vec<_> = s
+        .notices_since(two_dropped_mark)
+        .iter()
+        .filter(|n| n.text.contains("display filter"))
+        .map(|n| (n.text.as_str(), n.loss()))
+        .collect();
+    assert_eq!(
+        two_dropped_notices,
+        vec![(
+            "123456789012345678901234567890123456789012345678901234567890…: 2 display filter(s) can't be read on the reloaded fields, so they were removed: no field named 'name'",
+            None,
+        )]
+    );
+    assert_eq!(s.map().layer(places).unwrap().display_filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Readable"]);
     for id in ["service.import", "service.refresh", "service.groupPlan"] {
         assert!(s.registry.get(id).is_some_and(|c| c.effects.contains(crate::policy::Effect::Network)), "{id}");
     }
