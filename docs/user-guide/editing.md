@@ -312,10 +312,12 @@ grids. A projected layer uses **Layer's own grid**. It has one grid unit per uni
 system, with y down (a grid x is the system's x and a grid y minus its y, whichever way its axes
 point). Shapes built in it are written in the layer's own coordinates as built, with no conversion.
 A geographic layer on a supported projected map other than Web Mercator uses **Map's grid**.
-Otherwise it uses **Web Mercator grid metres**. Under Edit, the same choices are in Editing → New
-shape grid when a circle or rotated box tool is active. Grid changes affect new shapes; existing
-shapes retain their own construction grid when moved, resized or rotated. Undo/Redo retain those
-constructions within the session.
+Otherwise it uses **Web Mercator grid metres**. When either **Layer's own grid** or **Map's grid**
+applies, the grid dropdown offers only that non-image choice, not Web Mercator grid metres; a
+command can still request Web Mercator with `"frame": {"epsg": 3857}`. Under Edit, the same choices
+are in Editing → New shape grid when a circle or rotated box tool is active. Grid changes affect new
+shapes; existing shapes retain their own construction grid when moved, resized or rotated.
+Undo/Redo retain those constructions within the session.
 
 On desktop, header reads run in the background with progress and Cancel. Changing images, switching
 to Web Mercator, the layer's grid or the map's grid, or using **Cancel Grid Read** stops only that

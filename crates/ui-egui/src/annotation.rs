@@ -1,6 +1,6 @@
 //! Session-only image/grid choices shared by Annotate and the ordinary Edit tools.
 use crate::{Landed, RightPane, RustGisApp};
-use rustgis_engine::data::GeometryType;
+use rustgis_engine::data::{GeometryType, raster::Crs};
 use rustgis_engine::{Tool, box_edit::Frame, image_grid::Source};
 use serde_json::{Value, json};
 
@@ -216,7 +216,7 @@ fn layer_frame_source(app: &RustGisApp) -> (Frame, LayerFrameSource) {
         return (layer, LayerFrameSource::Layer);
     }
     if crs.is_geographic()
-        && let Some(map_crs) = app.session.map().own_system().filter(|map_crs| *map_crs != rustgis_engine::data::raster::Crs::WebMercator)
+        && let Some(map_crs) = app.session.map().own_system().filter(|map_crs| *map_crs != Crs::WebMercator)
     {
         let map = Frame::for_crs(map_crs);
         if map.is_system_grid() {
