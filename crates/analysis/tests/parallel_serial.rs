@@ -166,14 +166,15 @@ fn weighted(s: &Scene, scale: f64) -> Vec<(Coord, f64)> {
 /// writes a float exactly), and a raster's cells by their bits.
 type Made = Result<(String, Vec<u32>), String>;
 
+/// A vector or table tool's output, messages and coded losses in one comparable string.
+fn made(r: rustgis_analysis::ToolResult) -> (String, Vec<u32>) {
+    let losses: Vec<_> = r.losses.iter().map(|loss| (&loss.code, &loss.text)).collect();
+    (format!("{:?} {:?} {losses:?}", r.output, r.messages), Vec::new())
+}
+
 /// Every tool's output on the scene, by name, or its error.
 fn outputs(s: &Scene) -> Vec<(String, Made)> {
-    let tool = |id: &str, p: Json| {
-        rustgis_analysis::run(id, s, &p).map(|r| {
-            let losses: Vec<_> = r.losses.iter().map(|loss| (&loss.code, &loss.text)).collect();
-            (format!("{:?} {:?} {losses:?}", r.output, r.messages), Vec::new())
-        })
-    };
+    let tool = |id: &str, p: Json| rustgis_analysis::run(id, s, &p).map(made);
     let stats = json!([{"field": "v", "statistic": "SUM"}, {"field": "v", "statistic": "MEAN"}, {"field": "n", "statistic": "SUM"}]);
     let overlays = ["clip", "erase", "intersect", "identity", "union", "symmetricalDifference", "update", "split"];
     let mut out: Vec<(String, Made)> = overlays
@@ -216,13 +217,7 @@ fn outputs(s: &Scene) -> Vec<(String, Made)> {
     add("viewshed", viewshed.map(|v| (format!("{} {}", v.through_gaps, v.read_nearest), v.cells.iter().map(|c| c.to_bits()).collect())));
     let with_raster = WithRaster(s, &dem);
     let zonal = rustgis_analysis::run("zonalStats", &with_raster, &json!({"raster": "dem", "polygons": "polygons"}));
-    add(
-        "zonal statistics",
-        zonal.map(|r| {
-            let losses: Vec<_> = r.losses.iter().map(|loss| (&loss.code, &loss.text)).collect();
-            (format!("{:?} {:?} {losses:?}", r.output, r.messages), Vec::new())
-        }),
-    );
+    add("zonal statistics", zonal.map(made));
 
     let extent = Extent::new(-0.2, -0.2, 4.2, 4.2);
     let cell = 4.4 / f64::from(s.across);

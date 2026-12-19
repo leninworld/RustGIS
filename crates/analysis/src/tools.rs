@@ -2070,10 +2070,13 @@ const NO_AREA: &str = "a polygon with no area";
 
 /// How many features of a mask or overlay layer Clip or an overlay tool left out: those with no
 /// polygon ([`NO_POLYGON`]), and those whose polygons have no area ([`NO_AREA`]). A tool reports
-/// these as [`rustgis_data::loss::LossCode::DroppedFeature`] when the layer's geometry or
-/// attributes would itself enter its output (Union, Symmetrical Difference and Update), and as
-/// plain notices when the feature cannot change the output (Clip, Erase, Intersect, Identity and
-/// Split).
+/// these as [`rustgis_data::loss::LossCode::DroppedFeature`] for Union, Symmetrical Difference
+/// and Update: those tools write rows of that layer's own (Union and Update always for a usable
+/// feature, Symmetrical Difference for its part outside the input), so a left-out feature's
+/// attributes appear nowhere in the output. Clip, Erase, Intersect, Identity and Split never
+/// write a row of that layer's own; such a feature only cuts or adds attributes where it overlaps
+/// the input, and one with no polygon or no area gives them nothing to cut or join, so their
+/// output is the same and the notice is plain.
 #[derive(Clone, Copy, Default)]
 struct LeftOut {
     no_polygon: usize,
@@ -2081,9 +2084,11 @@ struct LeftOut {
 }
 
 impl LeftOut {
-    /// `tool`'s plain notices for features that cannot change its output, one for each kind there
-    /// are any of, `layer` being their layer. Use [`Self::losses`] when the feature itself would
-    /// enter the output.
+    /// `tool`'s plain notices for features of a layer that never gives a row of its own: with no
+    /// polygon or no area the feature gives the tool nothing to cut or join, so the output is the
+    /// same. One notice for each kind there are any of, `layer` being their layer. Use
+    /// [`Self::losses`] when the left-out feature's attributes instead appear nowhere in the
+    /// output.
     fn notes(self, tool: &str, layer: &str) -> Vec<String> {
         [(self.no_polygon, NO_POLYGON), (self.no_area, NO_AREA)]
             .into_iter()
@@ -2092,7 +2097,7 @@ impl LeftOut {
             .collect()
     }
 
-    /// `tool`'s coded losses for features whose own geometry or attributes would enter its output.
+    /// `tool`'s coded losses for left-out features whose attributes appear nowhere in its output.
     fn losses(self, tool: &str, layer: &str) -> Vec<rustgis_data::loss::LossMessage> {
         self.notes(tool, layer)
             .into_iter()
@@ -13862,10 +13867,12 @@ mod tests {
         );
     }
 
-    /// Features whose own geometry or attributes would enter the output are coded as dropped;
-    /// features that cannot change the output remain plain notices. Both kinds of feature that can
-    /// be left out are checked: one with no polygon and one whose parts union to no area. Update
-    /// writes the latter as it is, so only its no-polygon feature is left out.
+    /// Union, Symmetrical Difference and Update write rows of the overlay or update layer's own,
+    /// so a left-out feature's attributes appear nowhere in the output and it is coded as dropped.
+    /// The other tools never write a row of that layer's own; a feature with no polygon or no area
+    /// gives them nothing to cut or join, so the output is the same and the notice stays plain.
+    /// Both kinds of feature that can be left out are checked. Update writes the no-area feature as it is, so
+    /// only its no-polygon feature is left out.
     #[test]
     fn overlay_left_out_notices_follow_output_role() {
         let tools = [
