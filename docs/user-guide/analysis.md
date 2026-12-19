@@ -1046,12 +1046,13 @@ without geometry, a point or line in the polygon layer (as Minimum Bounding Geom
 are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
 whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
 to nothing (Update writes it as it is), saying how many. Union, Symmetrical Difference and Update
-write rows of the overlay or update layer's own: Union and Update always for a usable feature, and
-Symmetrical Difference for its part outside the input. A feature left out there for having no
-polygon or no area therefore has attributes that appear nowhere in the output, so the notice is
-`dropped.feature`. Clip, Erase, Split, Intersect and Identity never write a row of the overlay or
-mask layer's own. Such a feature only cuts or adds attributes where it overlaps the input, and one
-with no polygon or no area gives them nothing to cut or join, so their output is the same and the notice is plain.
+can write rows of the overlay or update layer's own: Update writes every usable feature, and Union
+and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to
+input rows). A feature left out there for having no polygon or no area therefore has attributes that
+appear nowhere in the output, so the notice is `dropped.feature`. Clip, Erase, Split, Intersect and
+Identity never write a row of the overlay or mask layer's own. Such a feature only cuts or adds
+attributes where it overlaps the input, and one with no polygon or no area gives them nothing to cut
+or join, so their output is the same and the notice is plain.
 An input polygon with a coordinate that isn't a number is left out by Clip, Intersect and Split and
 kept uncut by the others, and a line is broken at one; each is said, with how many. Clip also says
 how many input features it leaves out for having no geometry, or an empty one. When none of the

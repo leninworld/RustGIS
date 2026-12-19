@@ -2071,12 +2071,13 @@ const NO_AREA: &str = "a polygon with no area";
 /// How many features of a mask or overlay layer Clip or an overlay tool left out: those with no
 /// polygon ([`NO_POLYGON`]), and those whose polygons have no area ([`NO_AREA`]). A tool reports
 /// these as [`rustgis_data::loss::LossCode::DroppedFeature`] for Union, Symmetrical Difference
-/// and Update: those tools write rows of that layer's own (Union and Update always for a usable
-/// feature, Symmetrical Difference for its part outside the input), so a left-out feature's
-/// attributes appear nowhere in the output. Clip, Erase, Intersect, Identity and Split never
-/// write a row of that layer's own; such a feature only cuts or adds attributes where it overlaps
-/// the input, and one with no polygon or no area gives them nothing to cut or join, so their
-/// output is the same and the notice is plain.
+/// and Update: Update writes a row for every usable feature, while Union and Symmetrical
+/// Difference write a row of that layer's own for its part outside the input (and Union also
+/// joins overlapping parts to input rows), so a left-out feature's attributes appear nowhere in
+/// the output. Clip, Erase, Intersect, Identity and Split never write a row of that layer's own;
+/// such a feature only cuts or adds attributes where it overlaps the input, and one with no
+/// polygon or no area gives them nothing to cut or join, so their output is the same and the
+/// notice is plain.
 #[derive(Clone, Copy, Default)]
 struct LeftOut {
     no_polygon: usize,
@@ -2099,9 +2100,13 @@ impl LeftOut {
 
     /// `tool`'s coded losses for left-out features whose attributes appear nowhere in its output.
     fn losses(self, tool: &str, layer: &str) -> Vec<rustgis_data::loss::LossMessage> {
-        self.notes(tool, layer)
+        [(self.no_polygon, NO_POLYGON), (self.no_area, NO_AREA)]
             .into_iter()
-            .map(|text| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text })
+            .filter(|&(n, _)| n > 0)
+            .map(|(n, what)| rustgis_data::loss::LossMessage {
+                code: rustgis_data::loss::LossCode::DroppedFeature,
+                text: format!("{tool}: {n} feature(s) of '{layer}' left out, with their values: {what}"),
+            })
             .collect()
     }
 }
@@ -13740,13 +13745,8 @@ mod tests {
         let run = |tool: &str, key: &str, masks: Dataset, selected: Option<Vec<usize>>| {
             let m = Sel(Map(HashMap::from([("polys".to_string(), polys()), ("masks".to_string(), masks)])), selected);
             let res = crate::run(tool, &m, &serde_json::json!({"input": "polys", key: "masks"}))?;
-            let notes: Vec<String> = res
-                .messages
-                .iter()
-                .chain(res.losses.iter().map(|loss| &loss.text))
-                .filter(|m| m.contains("covering nothing"))
-                .cloned()
-                .collect();
+            let notes: Vec<String> =
+                res.messages.iter().chain(res.losses.iter().map(|loss| &loss.text)).filter(|m| m.contains("left out, ")).cloned().collect();
             let shapes: Vec<Option<Geometry>> = match res.output {
                 Output::Layer(ds) => ds.features.into_iter().map(|f| f.geometry).collect(),
                 Output::Layers(layers) => layers
@@ -13792,22 +13792,28 @@ mod tests {
             ("update", "update", "Update"),
             ("split", "split", "Split"),
         ];
-        let note = |name: &str, n: usize, what: &str| format!("{name}: {n} feature(s) of 'masks' left out, covering nothing: {what}");
+        let note = |tool: &str, name: &str, n: usize, what: &str| {
+            let detail = match tool {
+                "union" | "symmetricalDifference" | "update" => "with their values",
+                _ => "covering nothing",
+            };
+            format!("{name}: {n} feature(s) of 'masks' left out, {detail}: {what}")
+        };
         for (tool, key, name) in tools {
             let (clean, none) = run(tool, key, masks(false, tool), None).unwrap_or_else(|e| panic!("{tool}: {e}"));
             assert!(none.is_empty(), "{tool}: {none:?}");
             let (shapes, notes) = run(tool, key, masks(true, tool), None).unwrap_or_else(|e| panic!("{tool}: {e}"));
             assert_eq!(shapes, clean, "{tool}: the features covering nothing change nothing");
             let expected = match tool {
-                "clip" => vec![note(name, 5, NO_POLYGON), note(name, 2, NO_AREA)],
-                "update" => vec![note(name, 5, NO_POLYGON)],
-                _ => vec![note(name, 5, NO_POLYGON), note(name, 1, NO_AREA)],
+                "clip" => vec![note(tool, name, 5, NO_POLYGON), note(tool, name, 2, NO_AREA)],
+                "update" => vec![note(tool, name, 5, NO_POLYGON)],
+                _ => vec![note(tool, name, 5, NO_POLYGON), note(tool, name, 1, NO_AREA)],
             };
             assert_eq!(notes, expected, "{tool}");
             // The square, and the point and line twice over, selected: those two are counted once.
             let (shapes, notes) = run(tool, key, masks(true, tool), Some(vec![0, 1, 2, 2, 1])).unwrap_or_else(|e| panic!("{tool}: {e}"));
             assert_eq!(shapes, clean, "{tool}: selected");
-            assert_eq!(notes, [note(name, 2, NO_POLYGON)], "{tool}: selected");
+            assert_eq!(notes, [note(tool, name, 2, NO_POLYGON)], "{tool}: selected");
             // A bowtie covers ground: kept, without a word.
             let mut bowties = Dataset::new("masks", GeometryType::Polygon, vec![Field::new("b", FieldType::Integer)]);
             bowties.push(Some(bowtie()), vec![Value::Int(20)]);
@@ -13824,7 +13830,7 @@ mod tests {
                     format!("{name}: none of the 2 feature(s) of 'masks' covers anything: {NO_POLYGON}"),
                     "{tool}"
                 ),
-                (_, res) => assert_eq!(res.map(|(_, notes)| notes), Ok(vec![note(name, 2, NO_POLYGON)]), "{tool}"),
+                (_, res) => assert_eq!(res.map(|(_, notes)| notes), Ok(vec![note(tool, name, 2, NO_POLYGON)]), "{tool}"),
             }
             // One ring on a line alone: Clip's mask, unioned, is nothing; the overlay tools keep
             // it as the polygon it is, as before.
@@ -13848,7 +13854,7 @@ mod tests {
                     "{tool}"
                 ),
                 ("update", res) => assert_eq!(res.map(|(_, notes)| notes), Ok(vec![]), "{tool}"),
-                (_, res) => assert_eq!(res.map(|(_, notes)| notes), Ok(vec![note(name, 1, NO_AREA)]), "{tool}"),
+                (_, res) => assert_eq!(res.map(|(_, notes)| notes), Ok(vec![note(tool, name, 1, NO_AREA)]), "{tool}"),
             }
         }
         // A wrong Split field is said before the split polygons are looked at.
@@ -13867,12 +13873,13 @@ mod tests {
         );
     }
 
-    /// Union, Symmetrical Difference and Update write rows of the overlay or update layer's own,
+    /// Union, Symmetrical Difference and Update can write rows of the overlay or update layer's own,
     /// so a left-out feature's attributes appear nowhere in the output and it is coded as dropped.
     /// The other tools never write a row of that layer's own; a feature with no polygon or no area
     /// gives them nothing to cut or join, so the output is the same and the notice stays plain.
-    /// Both kinds of feature that can be left out are checked. Update writes the no-area feature as it is, so
-    /// only its no-polygon feature is left out.
+    /// Both kinds of feature that can be left out are checked, alongside a clean layer with no
+    /// left-out features. Update writes the no-area feature as it is, so only its no-polygon
+    /// feature is left out.
     #[test]
     fn overlay_left_out_notices_follow_output_role() {
         let tools = [
@@ -13885,13 +13892,23 @@ mod tests {
             ("update", "update", "Update", true),
             ("split", "split", "Split", false),
         ];
-        let note = |name: &str, what: &str| format!("{name}: 1 feature(s) of 'masks' left out, covering nothing: {what}");
+        let note = |coded: bool, name: &str, what: &str| {
+            let detail = if coded { "with their values" } else { "covering nothing" };
+            format!("{name}: 1 feature(s) of 'masks' left out, {detail}: {what}")
+        };
         let flat = |y: f64| vec![Coord::new(3.0, y), Coord::new(4.0, y), Coord::new(5.0, y), Coord::new(3.0, y)];
         for (tool, key, name, coded) in tools {
             let mut input = Dataset::new("input", GeometryType::Polygon, vec![Field::new("a", FieldType::Integer)]);
             input.push(Some(sq(0.0, 0.0, 2.0)), vec![Value::Int(1)]);
-            let mut masks = Dataset::new("masks", GeometryType::Polygon, vec![Field::new("b", FieldType::Integer)]);
-            masks.push(Some(sq(1.0, 1.0, 2.0)), vec![Value::Int(10)]);
+            let mut clean_masks = Dataset::new("masks", GeometryType::Polygon, vec![Field::new("b", FieldType::Integer)]);
+            clean_masks.push(Some(sq(1.0, 1.0, 2.0)), vec![Value::Int(10)]);
+            let clean_inputs = Map(HashMap::from([("input".to_string(), input.clone()), ("masks".to_string(), clean_masks.clone())]));
+            let clean = crate::run(tool, &clean_inputs, &serde_json::json!({"input": "input", key: "masks"}))
+                .unwrap_or_else(|e| panic!("{tool} clean: {e}"));
+            assert!(clean.losses.is_empty(), "{tool} clean losses: {:?}", clean.losses);
+            assert!(!clean.messages.iter().any(|m| m.contains("left out, ")), "{tool} clean messages: {:?}", clean.messages);
+
+            let mut masks = clean_masks;
             masks.push(None, vec![Value::Int(11)]);
             masks.push(Some(Geometry::Polygon(vec![vec![flat(3.0)], vec![flat(4.0)]])), vec![Value::Int(12)]);
             let inputs = Map(HashMap::from([("input".to_string(), input), ("masks".to_string(), masks)]));
@@ -13903,9 +13920,9 @@ mod tests {
                 .filter(|loss| loss.code == rustgis_data::loss::LossCode::DroppedFeature)
                 .map(|loss| loss.text.as_str())
                 .collect();
-            let plain: Vec<_> = result.messages.iter().filter(|message| message.contains("covering nothing")).map(String::as_str).collect();
-            let no_polygon = note(name, NO_POLYGON);
-            let no_area = note(name, NO_AREA);
+            let plain: Vec<_> = result.messages.iter().filter(|message| message.contains("left out, ")).map(String::as_str).collect();
+            let no_polygon = note(coded, name, NO_POLYGON);
+            let no_area = note(coded, name, NO_AREA);
             let expected: Vec<_> = if tool == "update" { vec![no_polygon.as_str()] } else { vec![no_polygon.as_str(), no_area.as_str()] };
             if coded {
                 assert_eq!(dropped, expected, "{tool}");
