@@ -355,7 +355,7 @@ struct DrawnRasterMask {
 impl DrawnRasterMask {
     fn of(map: &rustgis_map::Map, target: &Layer) -> Option<Self> {
         let name = &target.raster_mask.as_ref()?.raster;
-        let layer = map.layers.iter().find(|l| l.id != target.id && l.is_raster() && l.name.eq_ignore_ascii_case(name))?;
+        let layer = rustgis_render::value_mask_layer(map, target.id, name)?;
         let raster = layer.raster.as_ref()?;
         Some(DrawnRasterMask {
             id: layer.id,

@@ -542,19 +542,50 @@ fn expanding_a_group_while_the_labels_were_placed_still_lands() {
     assert!(s.map().layer_by_name("Cities Annotation").is_some());
 }
 
-#[test]
-fn a_mask_raster_removed_while_the_labels_were_placed_is_refused() {
+/// A map whose `Cities` are masked by the values of raster `dem`, with another raster `other`.
+fn masked_by_a_raster() -> Session {
     let mut s = world();
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
-    let raster = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
-    s.run("layer.mask", &json!({"layer": "Cities", "mask": {"raster": raster, "min": 250}})).unwrap();
+    s.run("layer.addDataBytes", &json!({"fileName": "other.tif", "data": dem_b64()})).unwrap();
+    assert!(s.map().layer_by_name("dem").is_some_and(|l| l.is_raster()));
+    assert!(s.map().layer_by_name("other").is_some_and(|l| l.is_raster()));
+    s.run("layer.mask", &json!({"layer": "Cities", "mask": {"raster": "dem", "min": 250}})).unwrap();
+    s
+}
+
+/// Turns raster layer `name` by 30 degrees.
+fn rotate_raster(s: &mut Session, name: &str) {
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == name).unwrap();
+    layer.raster.as_mut().unwrap().style.rotation = 30.0;
+}
+
+#[test]
+fn a_mask_raster_removed_or_restyled_while_the_labels_were_placed_is_refused() {
+    let changes: [(&str, fn(&mut Session)); 2] = [
+        ("removed", |s| {
+            s.run("layer.remove", &json!({"layer": "dem"})).unwrap();
+        }),
+        ("rotated", |s| rotate_raster(s, "dem")),
+    ];
+    for (what, change) in changes {
+        let mut s = masked_by_a_raster();
+        let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+        change(&mut s);
+        let depth = s.undo_depth();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+        assert!(error.contains("changed while the labels were placed"), "{what}: {error}");
+        assert!(s.map().layer_by_name("Cities Annotation").is_none(), "{what}: made the annotation");
+        assert_eq!(s.undo_depth(), depth, "{what}: the refused conversion left a step in Undo");
+    }
+}
+
+#[test]
+fn another_raster_restyled_while_the_labels_were_placed_still_lands() {
+    let mut s = masked_by_a_raster();
     let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
-    s.run("layer.remove", &json!({"layer": raster})).unwrap();
-    let depth = s.undo_depth();
-    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
-    assert!(error.contains("changed while the labels were placed"), "{error}");
-    assert!(s.map().layer_by_name("Cities Annotation").is_none());
-    assert_eq!(s.undo_depth(), depth, "the refused conversion left a step in Undo");
+    rotate_raster(&mut s, "other");
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").is_some());
 }
 
 /// What the prepared conversion of `Cities` says when it lands after `change`, or `None` if it landed.
