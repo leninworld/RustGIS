@@ -1554,13 +1554,14 @@ impl Session {
         keeps.contains(&n) || self.rerun_requests.contains(&n) || retries.any(|r| r.requests.contains(&n))
     }
 
-    /// Whether replacing `command` would give up its queued request `n`. The replacement's new
-    /// requests and every other waiting command can still keep it.
+    /// Whether replacing `command`'s waiting run would give up request `n`: that run waits for it,
+    /// whichever command asked first, and neither the new call nor another waiting run keeps it.
     #[cfg(feature = "geolibre")]
     pub(crate) fn replacement_gives_up_request(&self, command: &str, continuation: &crate::policy::Continuation, n: u64) -> bool {
         let keeps: Vec<u64> = self.call_requests.as_deref().unwrap_or_default().iter().map(|(n, _)| *n).collect();
-        let retries = self.plugin_retries.iter().filter(|r| !(r.id == command && self.same_url_caller(&r.continuation, continuation)));
-        !self.request_is_kept(n, &keeps, retries)
+        let own = |r: &&Retry| r.id == command && self.same_url_caller(&r.continuation, continuation);
+        self.plugin_retries.iter().any(|r| own(&r) && r.requests.contains(&n))
+            && !self.request_is_kept(n, &keeps, self.plugin_retries.iter().filter(|r| !own(r)))
     }
 
     /// Gives up the downloads `gone` waited for that neither `keeps` (the run replacing it) nor

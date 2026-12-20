@@ -507,12 +507,7 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
         }
         let stages_inputs = !rustgis_geolibre::staged_names(spec, params)?.is_empty();
         let replaced = s.call_plugin_command.as_deref().and_then(|command| {
-            s.url_waits
-                .runs
-                .iter()
-                .find(|r| r.command == command && s.url_waits.owner(r.request).is_some_and(|owner| s.same_url_caller(owner, &continuation)))
-                .filter(|r| s.replacement_gives_up_request(command, &continuation, r.request))
-                .map(|r| r.run.files.clone())
+            s.url_waits.runs.iter().find(|r| s.replacement_gives_up_request(command, &continuation, r.request)).map(|r| r.run.files.clone())
         });
         let room = browser_staged_room();
         let held = held_staged_bytes(s, replaced.as_ref());

@@ -486,8 +486,9 @@ fn a_shared_queued_geolibre_run_still_counts_for_a_commands_replacement() {
     let manifest = rustgis_plugins::testing::manifest(id, &["edit", "files"]);
     let zip = rustgis_plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &wasm)]);
     rustgis_plugins::load(rustgis_plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
-    s.run_leaving_downloads(&format!("plugin:{id}/f"), &scene_params).unwrap();
+    // `h` asks first, so the queued run is named for it; `f` then waits for the same one.
     s.run_leaving_downloads(&format!("plugin:{id}/h"), &json!({})).unwrap();
+    s.run_leaving_downloads(&format!("plugin:{id}/f"), &scene_params).unwrap();
     assert_eq!(s.url_waits.runs.len(), 1, "the commands share one queued run");
     let bytes = staged_bytes(&s.url_waits.runs[0].run);
     BROWSER_STAGED_ROOM.with(|room| room.set(Some(bytes)));
@@ -497,6 +498,13 @@ fn a_shared_queued_geolibre_run_still_counts_for_a_commands_replacement() {
 
     assert!(error.contains(&bytes_refusal("Slope", bytes, None, bytes)), "{error}");
     assert_eq!(s.url_waits.runs.len(), 1, "the other command's run stays queued");
+
+    // Once `h` no longer waits, replacing `f` drops the run, though it is still named for `h`.
+    s.plugin_retries.remove(0);
+    s.run_leaving_downloads(&format!("plugin:{id}/f"), &other_params).unwrap();
+    assert_eq!(s.url_waits.runs.len(), 1, "the old run went with its last waiting command");
+    let (run, _) = s.next_geolibre_run().unwrap().start();
+    assert!(run.argv.iter().any(|a| a.contains("other")), "{:?}", run.argv);
     rustgis_plugins::unload(id);
 }
 
