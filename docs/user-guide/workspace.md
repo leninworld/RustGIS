@@ -267,7 +267,8 @@ log no longer holds, cleared or turned off, is said at the top, and with a
 [`dropped.session-commands`](loss-codes.md#dropped.session-commands) notice. With a `path` (a
 `.py`, `.sh` or `.txt` file) it is written there too. Without a path the answer has
 `{fileName, text, commands, comments}`; with one it has `{fileName, commands, comments, path}` and
-the file, not the answer, holds the script text. History's **Save as Python Script…**
+the file, not the answer, holds the script text (in the browser the file is a download, and the
+answer keeps `text`). History's **Save as Python Script…**
 covers geoprocessing runs only; a [notebook](layouts.md#presentations-and-notebooks) (`notebook.save`) holds code you write
 yourself.
 

@@ -35,7 +35,7 @@ pub fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(
-                r#"{"format"?: "python" (default; for the rustgis package)|"command" (a line each: a command id, then its parameters as JSON, as the run tool and the Script pane take them), "path"?: ".py, .sh or .txt file to write it to as well (replaced when it is there)"} → without path: {fileName, text, commands: lines that run, comments: commands written as comments}; with path: {fileName, commands, comments, path: the file written}"#,
+                r#"{"format"?: "python" (default; for the rustgis package)|"command" (a line each: a command id, then its parameters as JSON, as the run tool and the Script pane take them), "path"?: ".py, .sh or .txt file to write it to as well (replaced when it is there)"} → without path: {fileName, text, commands: lines that run, comments: commands written as comments}; with path: {fileName, commands, comments, path: the file written} (and text in the browser, where the file is a download)"#,
             ),
     ]
 }
@@ -268,7 +268,8 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
     }
     let ext = if format == Format::Python { "py" } else { "txt" };
     let name = format!("{}_session.{ext}", file_stem(&s.project.name));
-    let answer = if p.get("path").is_some_and(|path| !path.is_null()) {
+    // The file holds the text, unless it is a download, which the caller can't read back.
+    let answer = if p.get("path").is_some_and(|path| !path.is_null()) && !s.downloads_files() {
         json!({"fileName": name, "commands": commands, "comments": comments})
     } else {
         json!({"fileName": name, "text": text, "commands": commands, "comments": comments})
@@ -381,7 +382,8 @@ impl Walk {
 struct Nested {
     /// The files its lines write.
     made: HashSet<String>,
-    /// Those no line names before the one that writes them: its own read of one finds it there.
+    /// Those named by no line before the one that writes them, nor there as an input too: a later
+    /// line's read of one finds it there.
     made_first: HashSet<String>,
     /// Whether one of its lines draws the map at the view.
     drawn: bool,
@@ -395,7 +397,7 @@ impl Nested {
             nested.drawn |= DRAWN_AT_THE_VIEW.contains(&id.as_str());
             if let Some(path) = written_path(id, params)
                 && nested.made.insert(path.to_string())
-                && !lines.iter().take(n).any(|(_, earlier)| names(earlier, path))
+                && lines.iter().take(n + 1).map(|(_, params)| mentions(params, path)).sum::<usize>() <= 1
             {
                 nested.made_first.insert(path.to_string());
             }
@@ -416,13 +418,13 @@ fn written_path<'a>(id: &str, params: &'a Value) -> Option<&'a str> {
     written.map(|(_, path)| path)
 }
 
-/// Whether a text in `params` is `path`.
-fn names(params: &Value, path: &str) -> bool {
+/// How many texts in `params` are `path`.
+fn mentions(params: &Value, path: &str) -> usize {
     match params {
-        Value::String(text) => text == path,
-        Value::Array(values) => values.iter().any(|v| names(v, path)),
-        Value::Object(keys) => keys.values().any(|v| names(v, path)),
-        _ => false,
+        Value::String(text) => usize::from(text == path),
+        Value::Array(values) => values.iter().map(|v| mentions(v, path)).sum(),
+        Value::Object(keys) => keys.values().map(|v| mentions(v, path)).sum(),
+        _ => 0,
     }
 }
 

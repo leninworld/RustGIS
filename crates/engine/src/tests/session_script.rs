@@ -350,32 +350,35 @@ fn a_session_script_records_only_nested_outputs_that_it_runs() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The file a tool writes on a `script.run`'s line is made by the script too.
+/// The file a tool writes on a `script.run`'s line is made by the script too, but not one the same
+/// line reads as well: that line can't run without it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_session_script_counts_a_nested_tools_output_as_made() {
     use crate::project_log::LogEntry;
     let dir = folder("nested-tool");
     let out = dir.join("cities.pmtiles");
-    let run = |key: &str| json!({"tool": "vectorToPmtiles", "params": {"input": "Cities", "minZoom": 0, "maxZoom": 0, key: out}});
-    for (key, comments) in [("output", 0), ("input", 1)] {
+    let read = || rustgis_data::provenance::Fingerprint {
+        path: out.display().to_string(),
+        size: None,
+        modified_ns: None,
+        sha256: None,
+        hash_unavailable: None,
+        incomplete: None,
+    };
+    let entry = |command: &str, params, inputs| LogEntry { command: command.into(), params, ok: true, inputs, ..Default::default() };
+    let tiles = |params: serde_json::Value| format!("gp.run {}", json!({"tool": "vectorToPmtiles", "params": params}));
+    for (script, inputs, comments) in [
+        (tiles(json!({"input": "Cities", "output": out})), vec![], 0),
+        (tiles(json!({"input": out})), vec![], 1),
+        (tiles(json!({"input": out, "output": out})), vec![read()], 2),
+    ] {
         let mut s = Session::new(Project::default());
-        let entry = |command: &str, params| LogEntry { command: command.into(), params, ok: true, ..Default::default() };
-        s.log.push(entry("script.run", json!({"script": format!("gp.run {}", run(key))})));
-        s.log.push(LogEntry {
-            inputs: vec![rustgis_data::provenance::Fingerprint {
-                path: out.display().to_string(),
-                size: None,
-                modified_ns: None,
-                sha256: None,
-                hash_unavailable: None,
-                incomplete: None,
-            }],
-            ..entry("map.addTiles", json!({"path": out}))
-        });
+        s.log.push(entry("script.run", json!({"script": script}), inputs));
+        s.log.push(entry("map.addTiles", json!({"path": out}), vec![read()]));
         for format in ["command", "python"] {
             let answer = s.run("project.sessionScript", &json!({"format": format})).unwrap();
-            assert_eq!(answer["comments"], comments, "{key}, {format}: {}", answer["text"]);
+            assert_eq!(answer["comments"], comments, "{script}, {format}: {}", answer["text"]);
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -430,6 +433,15 @@ fn a_session_script_leaves_text_out_of_an_answer_with_a_path() {
     assert!(text.starts_with("# The commands this RustGIS session ran") && text.contains("map.new {\"name\":\"Second\"}"), "{text}");
     assert_eq!(text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).count(), 2, "{text}");
     std::fs::remove_dir_all(dir).unwrap();
+
+    // Offered as a download, as in the browser, the file can't be read back: the answer keeps the text.
+    let mut browser = Session::new(Project::default());
+    browser.queue_gp_files = true;
+    browser.run("project.new", &json!({})).unwrap();
+    let pending = browser.run("project.sessionScript", &json!({"format": "command", "path": "session.txt"})).unwrap();
+    assert_eq!(browser.take_gp_files().len(), 1, "{pending}");
+    let answer = browser.acknowledge_gp_file(pending["download"].as_u64().unwrap(), None).unwrap();
+    assert!(answer["text"].as_str().is_some_and(|text| text.contains("project.new")), "{answer}");
 }
 
 /// The script reads the session log, which holds the user's own commands: in the user's session
