@@ -926,7 +926,7 @@ pub(crate) struct UrlWaits {
     pub(super) summaries: Vec<super::summary::Reading>,
     /// GeoLibre runs plugin commands left to the app in the web app, not yet taken by it
     /// ([`super::geolibre_runs`]).
-    pub(super) runs: Vec<super::geolibre_runs::LeftRun>,
+    pub(crate) runs: Vec<super::geolibre_runs::LeftRun>,
     /// Summaries run with callbacks no command waits for any more, whose read under way hasn't
     /// answered yet: they keep their turn until it does, and land nothing.
     pub(super) draining: Vec<super::summary::Reading>,
