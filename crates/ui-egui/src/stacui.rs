@@ -3313,6 +3313,19 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn start_pending_mosaic(app: &mut RustGisApp) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let keep = crate::exportjob::land(app);
+            if !keep || app.workflow.job.is_some() {
+                return keep;
+            }
+            assert!(std::time::Instant::now() < end, "the pending mosaic check never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the list-check worker publishes its result to its polled slot
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn download_as_mosaic_late_cancel_stops_the_add() {
         let (mut app, folder) = started_mosaic_download();
@@ -3373,7 +3386,7 @@ mod tests {
         assert_eq!(plain_notices(&app, "will be added when the map", &list), 1, "said once");
 
         app.run("map.activate", serde_json::json!({"name": &asked_in})).unwrap();
-        crate::exportjob::land(&mut app);
+        assert!(start_pending_mosaic(&mut app), "a started mosaic asks for frames until it lands");
         land_raster_job(&mut app);
         assert_eq!(rasters_of(&app, &asked_in), ["mosaic"]);
         assert_eq!(rasters_of(&app, "Other"), Vec::<String>::new());
@@ -3386,7 +3399,7 @@ mod tests {
         open_preset(&mut app, Some(Preset::Sentinel2), &serde_json::Value::Null).unwrap();
         wait_for_download_worker(&app);
 
-        assert!(crate::exportjob::land(&mut app), "a started mosaic asks for frames until it lands");
+        assert!(start_pending_mosaic(&mut app), "a started mosaic asks for frames until it lands");
         assert!(app.workflow.job.is_some(), "replacing the STAC pane state must not drop the export job's request");
         land_raster_job(&mut app);
     }
@@ -3403,7 +3416,7 @@ mod tests {
         assert!(crate::exportjob::save_is_idle(&app), "the pending mosaic must not block Save");
         assert!(crate::exportjob::idle(&app).is_ok(), "the pending mosaic must not block another export");
         land_raster_job(&mut app);
-        assert!(crate::exportjob::land(&mut app), "a started mosaic asks for frames until it lands");
+        assert!(start_pending_mosaic(&mut app), "a started mosaic asks for frames until it lands");
         assert!(app.export_job.is_none() && app.workflow.job.is_some(), "the saved mosaic request starts when the slot is free");
         assert!(app.workflow.result.is_some(), "the finished run's answer still shows while the mosaic is read");
         land_raster_job(&mut app);
