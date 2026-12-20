@@ -4094,7 +4094,7 @@ impl RustGisApp {
             if save_asking || model_asking || georef_asking {
                 self.picked_paths_cancelled(&purpose);
                 if georef_asking && !save_asking && !model_asking {
-                    georef_held += 1;
+                    georef_held += paths.len();
                 } else {
                     held += 1;
                 }
@@ -16856,6 +16856,19 @@ mod desktop_path_picker_tests {
             app.session.notices
         );
         assert!(!app.session.notices.iter().any(|notice| notice.error && notice.text.contains("missing-georef-project")));
+
+        // One answer of the picker may hold several files: each is counted.
+        let pictures = vec!["a.png".into(), "b.png".into(), "c.png".into()];
+        inbox.lock().unwrap().push(PickedPaths::new("assistantPicture", pictures));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(
+            app.session
+                .notices
+                .iter()
+                .any(|n| { n.text == "3 other files weren't opened: open them again once you've answered about the control points." }),
+            "{:?}",
+            app.session.notices
+        );
 
         // Returning to the owner is the same as cancelling the question; the same path is then taken.
         app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
