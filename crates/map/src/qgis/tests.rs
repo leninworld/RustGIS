@@ -356,16 +356,19 @@ fn a_note_past_many_past_the_cap_can_be_withdrawn() {
     assert_eq!(closing(&merged).map(|c| c.1), Some(1), "under its old layer it isn't found");
     merged.forget("print layouts", NoteKind::Skipped, "provisional");
     assert_eq!(closing(&merged), None, "the closing note goes with its last note");
-    // A style remembers its own picture loss even past the cap, and withdraws that occurrence.
+    // A style remembers its own picture loss even past the cap, and withdraws that occurrence,
+    // including after renaming from its file's base name to the layer's name.
     let mut pictures = Report::default();
     for i in 0..MAX_NOTES {
         pictures.approximated("other", format!("note {i}"));
     }
     let loss = rustgis_data::loss::LossCode::DroppedMarkerPicture;
     let twice = format!("{0}{0}", svg_marker("missing.svg", ""));
-    let style = read_style(&marker_qml("1", &twice), "places", &mut pictures).unwrap();
+    let style = read_style(&marker_qml("1", &twice), "stem", &mut pictures).unwrap();
+    assert!(pictures.images.is_empty(), "temporary image cache is cleared after parsing");
     assert_eq!(style.picture_notes.values().copied().collect::<Vec<_>>(), [2], "kept once, with its count");
     assert!(pictures.notes.iter().any(|n| n.loss == Some(loss)));
+    pictures.rename_layer("stem", "places");
     style.not_pictured("places", &mut pictures);
     assert!(!pictures.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", pictures.notes.last());
     // A report that never reached the cap has no closing note, and withdrawing changes nothing.

@@ -1666,7 +1666,7 @@ fn painted(l: Node, report: &Report) -> bool {
         return false;
     }
     let file = prop(&props(l), "name").map(str::trim).unwrap_or_default().to_string();
-    report.images.contains_key(&(file, Paint::of(Some(&svg_colours(l)))[0]))
+    matches!(report.images.get(&(file, Paint::of(Some(&svg_colours(l)))[0])), Some(Ok(_)))
 }
 
 /// The setting naming a marker layer `class`'s image file; none for one that shows no file.

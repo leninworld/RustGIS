@@ -201,6 +201,31 @@ impl Report {
         self.note_coded(layer, kind, None, text.into());
     }
 
+    /// Moves notes recorded for `from` (including any counted past [`MAX_NOTES`]) to `to`, when a
+    /// style read under its file's base name is applied to a layer of another name.
+    pub fn rename_layer(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        for (i, note) in self.notes.iter_mut().enumerate() {
+            if note.layer == from && !self.closing.values().any(|&c| c == i) {
+                note.layer = to.to_string();
+            }
+        }
+        let index = std::mem::take(&mut self.index);
+        for ((layer, kind, loss, text), i) in index {
+            let layer = if layer == from { to.to_string() } else { layer };
+            self.index.entry((layer, kind, loss, text)).or_insert(i);
+        }
+        let (old_hash, new_hash) = (text_hash(from), text_hash(to));
+        let past = std::mem::take(&mut self.past);
+        for ((kind, loss, layer_hash, text), count) in past {
+            let layer_hash = if layer_hash == old_hash { new_hash } else { layer_hash };
+            let entry = self.past.entry((kind, loss, layer_hash, text)).or_default();
+            *entry = entry.saturating_add(count);
+        }
+    }
+
     /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
     /// `other`'s closing notes (past its cap) are counted in this report's, never listed, and the
     /// notes in them can still be withdrawn as `layer`'s.
@@ -1534,6 +1559,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     for l in &mut project.layers {
         l.style.heat_units.clone_from(&project.crs);
     }
+    report.images.clear();
     Ok(project)
 }
 
@@ -1761,7 +1787,9 @@ pub fn read_style(text: &str, layer: &str, dir: &str, images: &mut ReadImage, re
         return Err("not a QGIS layer style (.qml): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
-    Ok(read_style_node(root, layer, report))
+    let style = read_style_node(root, layer, report);
+    report.images.clear();
+    Ok(style)
 }
 
 /// A layer's style from its `<maplayer>` (a project's) or a style file's `<qgis>` root.

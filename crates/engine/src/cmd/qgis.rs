@@ -3306,11 +3306,7 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
         let Some(name) = s.map().layer(id).map(|l| l.name.clone()) else { continue };
         // The notes made as it was read name the file's base name: each layer's own name here.
         let mut own = read_report.clone();
-        for note in &mut own.notes {
-            if note.layer == stem {
-                note.layer.clone_from(&name);
-            }
-        }
+        own.rename_layer(&stem, &name);
         // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
         // name it as styled.
         match apply_style(s, id, &name, &style, &mut own) {

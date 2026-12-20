@@ -4200,6 +4200,8 @@ fn permission_policy_agent_add_data_text_and_bytes_report_unread_qgis_style_pict
     );
     let mut session = world();
     let answer = session.run_scoped(agent(), &call).unwrap();
+    let layer_id = answer["layer"].as_u64().unwrap() as u32;
+    assert!(matches!(session.map().layer(layer_id).unwrap().symbol(0).marker, rustgis_map::Marker::Picture(_)));
     assert!(
         answer["qgisStyle"]["notes"].as_array().is_some_and(|notes| notes.iter().all(|note| note["loss"] != code.spec().id)),
         "{answer}"
