@@ -398,6 +398,8 @@ mod tests {
         ] {
             assert_eq!(super::super::is_mosaic_list(Path::new(name)), expected, "{name}");
         }
+        let store = tempfile::Builder::new().suffix(".json").tempdir().unwrap();
+        assert!(!super::super::is_mosaic_list(store.path()), "a folder, such as a Zarr store, is not a list");
     }
 
     /// A folder with a `tiles` folder of GeoTIFFs in it, removed when dropped.

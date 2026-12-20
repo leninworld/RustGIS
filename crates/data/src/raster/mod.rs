@@ -2671,10 +2671,11 @@ fn unreadable_gps() -> crate::loss::Note {
 
 /// Whether `path` names a raster mosaic list (`.json` or `.geojson`). The raster reader reads only
 /// paths it is told are rasters (`stac.addMosaic`, or a layer saved from it), so an ordinary JSON or
-/// GeoJSON file added as data stays a vector and cannot otherwise become a raster layer's path.
+/// GeoJSON file added as data stays a vector and cannot otherwise become a raster layer's path. A
+/// folder of such a name (a Zarr store) is not a list.
 pub fn is_mosaic_list(path: &Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
-    name.ends_with(".json") || name.ends_with(".geojson")
+    (name.ends_with(".json") || name.ends_with(".geojson")) && !path.is_dir()
 }
 
 /// Why a raster mosaic cannot be passed to a tool by its layer's source path.
