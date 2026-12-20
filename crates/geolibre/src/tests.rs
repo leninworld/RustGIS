@@ -716,7 +716,7 @@ fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder()
 }
 
 /// A raster mosaic's source is its JSON tile list, not a raster the runner can read. Even after
-/// that list is moved, its held pixels may be a coarse overview and must not be staged instead.
+/// that list is deleted, its held pixels may be a coarse overview and must not be staged instead.
 #[test]
 fn staging_refuses_a_raster_mosaic_after_its_list_is_gone() {
     struct Mosaic {
@@ -735,7 +735,7 @@ fn staging_refuses_a_raster_mosaic_after_its_list_is_gone() {
         }
     }
     let dir = Scratch::new("mosaic-stage");
-    let path = dir.file("mosaic.json");
+    let path = dir.file("mosaic.GeoJSON");
     std::fs::write(&path, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
     std::fs::remove_file(&path).unwrap();
     let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };

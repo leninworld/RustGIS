@@ -163,9 +163,10 @@ rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mos
   its size and the full size, and zooming in doesn't read the tiles again at full detail.
   Statistics and built-in tools see the overview. GeoLibre suite tools refuse the mosaic because
   its source path is the tile list rather than a raster file. For full detail, join the downloaded
-  tile GeoTIFFs in **Analyze › Workflows › Mosaic Rasters** (`raster.mosaic`) and write its
-  GeoTIFF, or run the tool on one tile. **Data › Export Raster** writes the overview when the
-  mosaic is held as one.
+  tile GeoTIFFs in **Analyze › Workflows › Mosaic Rasters** (`raster.mosaic`) and use the joined
+  layer, or run the tool on one tile. To write every band of a joined non-colour layer, run
+  `share.exportRaster` on it with `"band": "all"`; the Mosaic Rasters `path` writes only its
+  first band. **Data › Export Raster** writes the overview when the original mosaic is held as one.
 - A saved project keeps the list's path and reads the tiles again when it is opened, so the list and
   the tiles have to stay where they are.
 - It runs off the window, with progress by tile and Cancel. It isn't in the web app, which can't
