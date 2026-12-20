@@ -1549,13 +1549,27 @@ impl Session {
         Ok(answer)
     }
 
+    /// Whether request `n` is still kept by `keeps`, a rerun, or one of `retries`.
+    fn request_is_kept<'a>(&self, n: u64, keeps: &[u64], mut retries: impl Iterator<Item = &'a Retry>) -> bool {
+        keeps.contains(&n) || self.rerun_requests.contains(&n) || retries.any(|r| r.requests.contains(&n))
+    }
+
+    /// Whether replacing `command` would give up its queued request `n`. The replacement's new
+    /// requests and every other waiting command can still keep it.
+    #[cfg(feature = "geolibre")]
+    pub(crate) fn replacement_gives_up_request(&self, command: &str, continuation: &crate::policy::Continuation, n: u64) -> bool {
+        let keeps: Vec<u64> = self.call_requests.as_deref().unwrap_or_default().iter().map(|(n, _)| *n).collect();
+        let retries = self.plugin_retries.iter().filter(|r| !(r.id == command && self.same_url_caller(&r.continuation, continuation)));
+        !self.request_is_kept(n, &keeps, retries)
+    }
+
     /// Gives up the downloads `gone` waited for that neither `keeps` (the run replacing it) nor
     /// another waiting run still waits for: the addresses of those not started, which are never
     /// downloaded now. (One under way is refused, and said, when it lands.)
     fn give_up_requests(&mut self, gone: &Retry, keeps: &[u64]) -> Vec<String> {
         let mut cancelled = Vec::new();
         for n in &gone.requests {
-            if !keeps.contains(n) && !self.rerun_requests.contains(n) && !self.plugin_retries.iter().any(|r| r.requests.contains(n)) {
+            if !self.request_is_kept(*n, keeps, self.plugin_retries.iter()) {
                 // Not yet taken by the front end: not downloaded at all, so nothing will land it.
                 let queued: Vec<String> = self
                     .url_requests

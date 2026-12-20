@@ -509,6 +509,7 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
                 .runs
                 .iter()
                 .find(|r| r.command == command && s.url_waits.owner(r.request).is_some_and(|owner| s.same_url_caller(owner, &continuation)))
+                .filter(|r| s.replacement_gives_up_request(command, &continuation, r.request))
                 .map(|r| r.run.files.clone())
         });
         let room = browser_staged_room();

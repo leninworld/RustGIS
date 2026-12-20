@@ -14,7 +14,7 @@
 //! The same call made again, in the same run or while its run is under way, is that run, not
 //! another. Cancel answers the command's run again with the cancelled error; a run the runner has
 //! started still finishes, and its answer is dropped. The Tools pane's and plugins' waiting runs
-//! share the count and copied-input byte limits enforced by [`external_start`].
+//! share the copied-input byte limit enforced by [`external_start`] and the same count limit.
 //!
 //! Until the user has loaded the GeoLibre tools in the Tools pane no GeoLibre tool is listed, and
 //! the call is refused at once, saying to load them: the call never loads the tool list itself.
