@@ -395,7 +395,9 @@ pub(crate) const MAX_ASYNC_RUNS: usize = 8;
 /// cannot report its available memory, and a page can address 4 GB, so 512 MB leaves room for the
 /// runner, the project and results. [`external_start`] is used only where the app has an
 /// asynchronous runner. A first run starts at any size, as before. A run that stages no files
-/// takes no room and is not refused by this limit.
+/// takes no room and is not refused by this limit. What a run would add is known only once its
+/// inputs are written (a layer as GeoJSON or CSV text, a raster mostly as a compressed GeoTIFF), so
+/// a run refused for it has made its copy first, beside what is held, and drops it then.
 #[cfg(feature = "geolibre")]
 pub(crate) const BROWSER_STAGED_BYTES: u64 = 512 << 20;
 
