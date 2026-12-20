@@ -35,7 +35,7 @@ pub fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(
-                r#"{"format"?: "python" (default; for the rustgis package)|"command" (a line each: a command id, then its parameters as JSON, as the run tool and the Script pane take them), "path"?: ".py, .sh or .txt file to write it to as well (replaced when it is there)"} → {fileName, text, commands: lines that run, comments: commands written as comments, path?: the file written}"#,
+                r#"{"format"?: "python" (default; for the rustgis package)|"command" (a line each: a command id, then its parameters as JSON, as the run tool and the Script pane take them), "path"?: ".py, .sh or .txt file to write it to as well (replaced when it is there)"} → without path: {fileName, text, commands: lines that run, comments: commands written as comments}; with path: {fileName, commands, comments, path: the file written}"#,
             ),
     ]
 }
@@ -63,7 +63,7 @@ enum Step {
     Note(String),
     /// A `script.run`'s own lines, written as they are (the command format: a script can't run
     /// a script).
-    Lines(String),
+    Lines { notes: Vec<String>, script: String },
 }
 
 /// What the script knows while it goes through the log.
@@ -133,7 +133,7 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
     // open, a template); else it starts in the project open before the log's first command.
     let first_run = steps.iter().find_map(|step| match step {
         Step::Run { cmd, .. } => Some(cmd.clone()),
-        Step::Lines(script) => script.lines().filter_map(crate::parameters::script_line).find_map(Result::ok).map(|(id, _)| id),
+        Step::Lines { script, .. } => script.lines().filter_map(crate::parameters::script_line).find_map(Result::ok).map(|(id, _)| id),
         Step::Comment { .. } | Step::Note(_) => None,
     });
     let starts_new = first_run.is_none_or(|cmd| super::spec(&cmd).is_some_and(|c| c.effects.contains(crate::policy::Effect::Replaces)));
@@ -194,8 +194,11 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
                 comments += 1;
             }
             Step::Note(note) => body.push_str(&format!("{title}: {note}\n")),
-            Step::Lines(script) => {
+            Step::Lines { notes, script } => {
                 body.push_str(&format!("{title}: its lines, one by one\n"));
+                for note in notes {
+                    body.push_str(&format!("# {note}\n"));
+                }
                 for l in script.lines() {
                     body.push_str(l);
                     body.push('\n');
@@ -265,7 +268,11 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
     }
     let ext = if format == Format::Python { "py" } else { "txt" };
     let name = format!("{}_session.{ext}", file_stem(&s.project.name));
-    let answer = json!({"fileName": name, "text": text, "commands": commands, "comments": comments});
+    let answer = if p.get("path").is_some_and(|path| !path.is_null()) {
+        json!({"fileName": name, "commands": commands, "comments": comments})
+    } else {
+        json!({"fileName": name, "text": text, "commands": commands, "comments": comments})
+    };
     super::history::written(s, "project.sessionScript", p, &text, answer)
 }
 
@@ -277,7 +284,7 @@ impl Walk {
         let made_differently = match &step {
             // A command that failed may have changed the project part way.
             Step::Comment { .. } => (e.ok || changes_project(&e.command)) && !NOT_WORK.contains(&e.command.as_str()),
-            Step::Lines(_) => true,
+            Step::Lines { .. } => true,
             Step::Run { .. } | Step::Note(_) => false,
         };
         self.diverged |= made_differently;
@@ -320,7 +327,13 @@ impl Walk {
                 quoted(&line(plugin))
             ));
         }
-        if let Some(path) = e.inputs.iter().find(|i| i.incomplete.is_none() && !self.made.contains(&i.path) && self.gone.missing(&i.path)) {
+        let nested = (cmd == "script.run").then(|| params.get("script").and_then(Value::as_str)).flatten().map(Nested::of);
+        if let Some(path) = e.inputs.iter().find(|i| {
+            i.incomplete.is_none()
+                && !self.made.contains(&i.path)
+                && !nested.as_ref().is_some_and(|nested| nested.made_first.contains(&i.path))
+                && self.gone.missing(&i.path)
+        }) {
             return with(format!("it read {}, which is no longer there", line(&path.path)));
         }
         if self.format == Format::Command && super::workflows::refused_in_script(&cmd) {
@@ -334,7 +347,10 @@ impl Walk {
                     .filter_map(crate::parameters::script_line)
                     .any(|l| l.is_ok_and(|(id, _)| matches!(id.as_str(), "edit.undo" | "edit.redo")));
                 if !undoes {
-                    return Step::Lines(lines.to_string());
+                    let nested = nested.unwrap_or_else(|| Nested::of(lines));
+                    self.made.extend(nested.made);
+                    let notes = nested.drawn.then(|| view_note().to_string()).into_iter().collect();
+                    return Step::Lines { notes, script: lines.to_string() };
                 }
             }
             return with("a script can't run it: run it by itself".into());
@@ -344,13 +360,74 @@ impl Walk {
             notes.push(format!("It read {}, which has changed since.", line(&path.path)));
         }
         if DRAWN_AT_THE_VIEW.contains(&cmd.as_str()) {
-            notes.push("It drew the map at the view of the time, which the log doesn't keep: set the view before it.".into());
+            notes.push(view_note().into());
+        }
+        if let Some(nested) = nested {
+            if nested.drawn {
+                notes.push(view_note().into());
+            }
+            self.made.extend(nested.made);
         }
         if let Some(path) = params.get("path").and_then(Value::as_str) {
             self.made.insert(path.to_string());
         }
         Step::Run { notes, cmd, params }
     }
+}
+
+/// What replaying a `script.run` makes. Paths keep the spelling in the script, as top-level output
+/// paths keep theirs.
+#[derive(Default)]
+struct Nested {
+    /// The files its lines write.
+    made: HashSet<String>,
+    /// Those no line names before the one that writes them: its own read of one finds it there.
+    made_first: HashSet<String>,
+    /// Whether one of its lines draws the map at the view.
+    drawn: bool,
+}
+
+impl Nested {
+    fn of(script: &str) -> Self {
+        let mut nested = Self::default();
+        let lines: Vec<_> = script.lines().filter_map(crate::parameters::script_line).filter_map(Result::ok).collect();
+        for (n, (id, params)) in lines.iter().enumerate() {
+            nested.drawn |= DRAWN_AT_THE_VIEW.contains(&id.as_str());
+            if let Some(path) = written_path(id, params)
+                && nested.made.insert(path.to_string())
+                && !lines.iter().take(n).any(|(_, earlier)| names(earlier, path))
+            {
+                nested.made_first.insert(path.to_string());
+            }
+        }
+        nested
+    }
+}
+
+/// The file `id` writes when it runs with `params`, as given: a command's own, or the output of the
+/// tool `gp.run` runs.
+fn written_path<'a>(id: &str, params: &'a Value) -> Option<&'a str> {
+    let written = if id == "gp.run" {
+        let tool = super::gp::resolve_tool(params.get("tool")?.as_str()?)?;
+        super::exports::destination(id, params.get("params")?, Some(tool))
+    } else {
+        super::exports::destination(id, params, None)
+    };
+    written.map(|(_, path)| path)
+}
+
+/// Whether a text in `params` is `path`.
+fn names(params: &Value, path: &str) -> bool {
+    match params {
+        Value::String(text) => text == path,
+        Value::Array(values) => values.iter().any(|v| names(v, path)),
+        Value::Object(keys) => keys.values().any(|v| names(v, path)),
+        _ => false,
+    }
+}
+
+fn view_note() -> &'static str {
+    "It drew the map at the view of the time, which the log doesn't keep: set the view before it."
 }
 
 /// Whether `id` is a command that changes the project (an unknown one may).
