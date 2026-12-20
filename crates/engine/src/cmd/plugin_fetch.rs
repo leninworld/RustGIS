@@ -1558,7 +1558,7 @@ impl Session {
     /// whichever command asked first, and neither the new call nor another waiting run keeps it.
     #[cfg(feature = "geolibre")]
     pub(crate) fn replacement_gives_up_request(&self, command: &str, continuation: &crate::policy::Continuation, n: u64) -> bool {
-        let keeps: Vec<u64> = self.call_requests.as_deref().unwrap_or_default().iter().map(|(n, _)| *n).collect();
+        let keeps: Vec<u64> = self.call_requests.as_deref().unwrap_or_default().iter().map(|(kept, _)| *kept).collect();
         let own = |r: &&Retry| r.id == command && self.same_url_caller(&r.continuation, continuation);
         self.plugin_retries.iter().any(|r| own(&r) && r.requests.contains(&n))
             && !self.request_is_kept(n, &keeps, self.plugin_retries.iter().filter(|r| !own(r)))

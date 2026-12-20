@@ -394,12 +394,13 @@ pub(crate) const MAX_ASYNC_RUNS: usize = 8;
 /// The most copied input files waiting asynchronous GeoLibre runs keep together. The browser
 /// cannot report its available memory, and a page can address 4 GB, so 512 MB leaves room for the
 /// runner, the project and results. [`external_start`] is used only where the app has an
-/// asynchronous runner. A first run starts at any size, as before. A run that stages no files
-/// takes no room and is not refused by this limit. What a run would add is known only once its
-/// inputs are written (a layer as GeoJSON or CSV text, a raster mostly as a compressed GeoTIFF), so
-/// a run refused for it has made its copy first, beside what is held, and drops it then.
-/// A queued run a plugin command asked for again replaces is left out, so a command can correct its
-/// input: its copy stays until the new call is kept, so for that call both are held.
+/// asynchronous runner. A first run starts at any size, as before. A run that stages no files takes
+/// no room and is not refused by this limit. What a run would add is known only once its inputs are
+/// written (a layer as GeoJSON or CSV text, a raster mostly as a compressed GeoTIFF), so a run
+/// refused for it has made its copy first, beside what is held, and drops it then. Queued runs a
+/// plugin command asked for again replaces are left out, so the command can correct its input.
+/// While the replacement call is checked, memory can pass the cap by those replaced copies plus
+/// the copy being made; when nothing else is held, the new run starts at any size, like a first run.
 #[cfg(feature = "geolibre")]
 pub(crate) const BROWSER_STAGED_BYTES: u64 = 512 << 20;
 
@@ -427,11 +428,11 @@ fn staged_files_bytes(files: &[(String, Vec<u8>)]) -> u64 {
 
 /// Bytes in the staged file copies still held by a runner, pruning runs whose last copy went.
 #[cfg(feature = "geolibre")]
-fn held_staged_bytes(s: &mut Session, replaced: Option<&std::sync::Arc<Vec<(String, Vec<u8>)>>>) -> u64 {
+fn held_staged_bytes(s: &mut Session, replaced: &[std::sync::Arc<Vec<(String, Vec<u8>)>>]) -> u64 {
     let mut held = 0u64;
     s.staged_geolibre_files.retain(|weak| {
         let Some(files) = weak.upgrade() else { return false };
-        if replaced.is_none_or(|old| !std::sync::Arc::ptr_eq(old, &files)) {
+        if !replaced.iter().any(|old| std::sync::Arc::ptr_eq(old, &files)) {
             held = held.saturating_add(staged_files_bytes(&files));
         }
         true
@@ -506,11 +507,16 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
             return Err(format!("no GeoLibre tool '{tool}'"));
         }
         let stages_inputs = !rustgis_geolibre::staged_names(spec, params)?.is_empty();
-        let replaced = s.call_plugin_command.as_deref().and_then(|command| {
-            s.url_waits.runs.iter().find(|r| s.replacement_gives_up_request(command, &continuation, r.request)).map(|r| r.run.files.clone())
+        let replaced: Vec<_> = s.call_plugin_command.as_deref().map_or_else(Vec::new, |command| {
+            s.url_waits
+                .runs
+                .iter()
+                .filter(|r| s.replacement_gives_up_request(command, &continuation, r.request))
+                .map(|r| r.run.files.clone())
+                .collect()
         });
         let room = browser_staged_room();
-        let held = held_staged_bytes(s, replaced.as_ref());
+        let held = held_staged_bytes(s, &replaced);
         if stages_inputs && held >= room && held > 0 {
             return Err(staged_bytes_refusal(spec.name, held, None, room));
         }

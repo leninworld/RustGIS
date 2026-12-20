@@ -282,8 +282,8 @@ fn calls_module(commands: &[(Option<char>, Option<(usize, u8)>, &[serde_json::Va
             at += request.len();
         }
         match (id, byte) {
-            (Some(id), Some((at, byte))) => calls.push_str(&format!(
-                "(if (i32.and (i32.eq (i32.load8_u (i32.add (local.get $request) (i32.const 15))) (i32.const {})) (i32.eq (i32.load8_u (i32.add (local.get $request) (i32.const {at}))) (i32.const {byte}))) (then {block}))\n",
+            (Some(id), Some((offset, byte))) => calls.push_str(&format!(
+                "(if (i32.and (i32.eq (i32.load8_u (i32.add (local.get $request) (i32.const 15))) (i32.const {})) (i32.eq (i32.load8_u (i32.add (local.get $request) (i32.const {offset}))) (i32.const {byte}))) (then {block}))\n",
                 u32::from(*id)
             )),
             (Some(id), None) => calls.push_str(&format!(

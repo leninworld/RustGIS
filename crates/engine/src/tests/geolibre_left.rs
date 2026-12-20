@@ -416,6 +416,60 @@ fn a_replaced_commands_queued_geolibre_run_is_given_up() {
 }
 
 #[test]
+fn a_replacement_leaves_out_every_queued_geolibre_run_it_gives_up() {
+    if isolate_process_test("tests::geolibre_left::a_replacement_leaves_out_every_queued_geolibre_run_it_gives_up") {
+        return;
+    }
+    external_load_manifests(
+        &json!([{
+            "id": "slope", "display_name": "Slope", "params": [
+                {"name": "input", "data_kind": "raster", "io_role": "input", "required": true},
+                {"name": "output", "data_kind": "raster", "io_role": "output"}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let mut s = Session::new(Project::default());
+    for name in ["scene", "other", "replacement"] {
+        s.run("layer.addDataBytes", &json!({"fileName": format!("{name}.tif"), "data": utm_tiff_b64()})).unwrap();
+    }
+    s.geolibre_runs_left = true;
+    let id = "eng-gl-two-replaced";
+    let run = |input| json!({"op": "gp.run", "params": {"tool": "geolibre:slope", "params": {"input": input}}});
+    let own_and_shared = [run("other"), run("scene")];
+    let replacement = run("replacement");
+    let other_params = json!({"input": "other"});
+    let replacement_params = json!({"input": "replacement"});
+    let request = json!({"abi": 1, "kind": "command", "id": "f", "params": other_params, "lang": "en"}).to_string();
+    let input_at = request.find("other").unwrap();
+    let wasm = rustgis_plugins::testing::wasm_with_host_calls_by_command_and_byte(&[
+        ('h', None, std::slice::from_ref(&own_and_shared[1])),
+        ('f', Some((input_at, b'o')), &own_and_shared),
+        ('f', Some((input_at, b'r')), std::slice::from_ref(&replacement)),
+    ]);
+    let manifest = rustgis_plugins::testing::manifest(id, &["edit", "files"]);
+    let zip = rustgis_plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &wasm)]);
+    rustgis_plugins::load(rustgis_plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+
+    // `f` holds its own run and `h`'s shared run. Once `h` stops waiting, replacing `f` gives up both.
+    s.run_leaving_downloads(&format!("plugin:{id}/h"), &json!({})).unwrap();
+    s.run_leaving_downloads(&format!("plugin:{id}/f"), &other_params).unwrap();
+    assert_eq!(s.url_waits.runs.len(), 2);
+    let bytes = staged_bytes(&s.url_waits.runs[0].run);
+    assert_eq!(staged_bytes(&s.url_waits.runs[1].run), bytes);
+    s.plugin_retries.remove(0);
+    BROWSER_STAGED_ROOM.with(|room| room.set(Some(bytes)));
+
+    s.run_leaving_downloads(&format!("plugin:{id}/f"), &replacement_params).unwrap();
+
+    assert_eq!(s.url_waits.runs.len(), 1, "both replaced runs went, and the replacement remains");
+    let (run, _) = s.next_geolibre_run().unwrap().start();
+    assert!(run.argv.iter().any(|a| a.contains("replacement")), "{:?}", run.argv);
+    rustgis_plugins::unload(id);
+}
+
+#[test]
 fn another_commands_queued_geolibre_run_still_counts() {
     if isolate_process_test("tests::geolibre_left::another_commands_queued_geolibre_run_still_counts") {
         return;
