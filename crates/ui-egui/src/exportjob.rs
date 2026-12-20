@@ -50,15 +50,26 @@ impl MosaicFor {
 pub(crate) struct PendingMosaic {
     to: MosaicFor,
     list: String,
+    /// The list as the download left it, so one replaced while this waits isn't added as its own.
+    wrote: Option<u64>,
     /// The wait for its map has been said, which is done once.
     said: bool,
-    /// It has waited for the raster-workflow slot.
-    queued: bool,
+}
+
+/// What a mosaic list holds, as a hash of its bytes; `None` for one that doesn't read. A list
+/// holds only its tiles' items, so it is read where the window runs.
+fn list_contents(list: &str) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    let bytes = std::fs::read(list).ok()?;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&bytes);
+    Some(hasher.finish())
 }
 
 impl PendingMosaic {
     fn new(to: MosaicFor, list: String) -> Self {
-        Self { to, list, said: false, queued: false }
+        let wrote = list_contents(&list);
+        Self { to, list, wrote, said: false }
     }
 }
 
@@ -191,6 +202,8 @@ pub(crate) fn add_mosaic_after_download(app: &mut RustGisApp, answer: &Value, to
     } else if let Some(list) = answer.get("list").and_then(Value::as_str) {
         app.pending_mosaics.push(PendingMosaic::new(to, list.to_string()));
         poll_pending_mosaics(app);
+    } else {
+        missing_mosaic_list_notice(app);
     }
 }
 
@@ -208,8 +221,8 @@ pub(crate) fn cancel_running(app: &RustGisApp) {
 
 /// Says what an export wrote once it's done (or why it failed), and starts a downloaded mosaic
 /// once its map is active and the raster slot is free: called every frame. `true` while an export
-/// runs or a mosaic waits for that slot. One waiting for its map needs no frames: activating the map
-/// draws one.
+/// runs, a mosaic waits for that slot, or the mosaic it just started is running. One waiting for its
+/// map needs no frames: activating the map draws one.
 pub fn land(app: &mut RustGisApp) -> bool {
     let export_running = land_export(app);
     let waiting_for_slot = poll_pending_mosaics(app);
@@ -224,6 +237,9 @@ fn land_export(app: &mut RustGisApp) -> bool {
     let cancelled = job.control.is_cancelled();
     let table_step = job.table_step.take();
     let mosaic_after = job.mosaic_after.take();
+    // Read before delivery: replacing the project can refuse the answer after the worker has
+    // already written the files and list.
+    let saved_list = done.as_ref().ok().and_then(Wrote::saved_list).map(str::to_string);
     app.export_job = None;
     // Its notices (a failure among them) are the command's; the answer was for a script, which
     // waits for its own.
@@ -261,14 +277,7 @@ fn land_export(app: &mut RustGisApp) -> bool {
     if command == "stac.download"
         && let Some(to) = mosaic_after
     {
-        let list = landed.as_ref().ok().and_then(|answer| answer.get("list")).and_then(serde_json::Value::as_str).map(str::to_string);
-        if let Some(list) = list {
-            if cancelled {
-                saved_mosaic_notice(app, &list);
-            } else {
-                app.pending_mosaics.push(PendingMosaic::new(to, list));
-            }
-        }
+        finish_mosaic_download(app, to, saved_list.as_deref(), cancelled || landed.is_err());
     }
     if matches!(command, "project.save" | "project.saveAs") {
         if landed.is_ok() {
@@ -291,6 +300,22 @@ fn saved_mosaic_notice(app: &mut RustGisApp, list: &str) {
     app.session.notify(text, false);
 }
 
+/// Says why a Download as mosaic request has nothing it can add.
+fn missing_mosaic_list_notice(app: &mut RustGisApp) {
+    app.session.notify(tl!("The download did not save a mosaic list, so the mosaic was not added.").to_string(), false);
+}
+
+/// Keeps or says a mosaic request after its download worker has finished. One that failed or was
+/// cancelled without saving a list has said so itself.
+fn finish_mosaic_download(app: &mut RustGisApp, to: MosaicFor, saved_list: Option<&str>, could_not_add: bool) {
+    match saved_list {
+        Some(list) if could_not_add => saved_mosaic_notice(app, list),
+        Some(list) => app.pending_mosaics.push(PendingMosaic::new(to, list.to_string())),
+        None if could_not_add => {}
+        None => missing_mosaic_list_notice(app),
+    }
+}
+
 /// Starts the first waiting mosaic whose map is active, once the raster-workflow slot is free.
 /// `true` while one waits for that slot.
 fn poll_pending_mosaics(app: &mut RustGisApp) -> bool {
@@ -308,10 +333,17 @@ fn poll_pending_mosaics(app: &mut RustGisApp) -> bool {
         };
         if pending.to.map == active.map {
             if ready.is_none() && app.workflow.job.is_none() {
+                if list_contents(&pending.list) != pending.wrote {
+                    let text = crate::i18n::fmt(
+                        "The mosaic was not added because its list {path} was changed or removed after its download.",
+                        &[("path", &pending.list)],
+                    );
+                    app.session.notify(text, false);
+                    continue;
+                }
                 ready = Some(pending);
                 continue;
             }
-            pending.queued = true;
         } else if !std::mem::replace(&mut pending.said, true) {
             let text = crate::i18n::fmt(
                 "The mosaic from {path} will be added when the map {map} is active again.",
@@ -324,22 +356,18 @@ fn poll_pending_mosaics(app: &mut RustGisApp) -> bool {
     if let Some(pending) = ready {
         // The run it waited for may have just landed, with its answer or error only in the Workflows
         // pane, which this start clears: the error is said, and the answer stays until the mosaic lands.
-        let answer = pending.queued.then(|| app.workflow.result.take()).flatten();
-        if pending.queued
-            && let Some(error) = app.workflow.error.take()
-        {
+        let answer = app.workflow.result.take();
+        if let Some(error) = app.workflow.error.take() {
             app.session.notify(error, true);
         }
         match app.run("stac.addMosaic", json!({"path": &pending.list})) {
-            Ok(_) => app.ui.stac.error = None,
-            Err(error) => {
-                app.ui.stac.error = Some(crate::connectionui::translated(&error));
-                saved_mosaic_notice(app, &pending.list);
-            }
+            Ok(_) => {}
+            Err(_) => saved_mosaic_notice(app, &pending.list),
         }
         if answer.is_some() {
             app.workflow.result = answer;
         }
+        return app.workflow.job.is_some() || app.pending_mosaics.iter().any(|p| p.to.map == active.map);
     }
     app.pending_mosaics.iter().any(|p| p.to.map == active.map)
 }
@@ -379,6 +407,80 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mosaic started by the poller keeps frame polling active until `land_job` takes over on
+    /// the next frame.
+    #[test]
+    fn starting_a_pending_mosaic_keeps_repainting() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("raster.rasterize", json!({"layer": "Countries", "field": "name", "cellSize": 5})).unwrap();
+        let to = MosaicFor::active(&app);
+        add_mosaic_after_download(&mut app, &json!({"list": "missing-mosaic.json"}), to);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < end, "the raster job never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the raster worker publishes completion to its polled slot
+        }
+
+        assert!(land(&mut app), "starting the mosaic must keep frame polling active");
+        assert!(app.workflow.job.is_some());
+    }
+
+    /// A written list is named when delivery cannot add it.
+    #[test]
+    fn a_failed_mosaic_delivery_names_the_list_already_on_disk() {
+        let mut app = RustGisApp::with_sample();
+        let to = MosaicFor::active(&app);
+        let dir = tempfile::tempdir().unwrap();
+        let tile = dir.path().join("tile.tif");
+        let list = dir.path().join("mosaic.json");
+        std::fs::write(&tile, b"tile").unwrap();
+        std::fs::write(&list, b"list").unwrap();
+        let list = list.display().to_string();
+
+        finish_mosaic_download(&mut app, to, Some(&list), true);
+        assert!(tile.is_file());
+        assert!(
+            app.session.notices.iter().any(|notice| !notice.error && notice.text.contains(&list) && notice.text.contains("stac.addMosaic"))
+        );
+    }
+
+    /// A landed download with no written list says so and never claims a list path; one that
+    /// failed or was cancelled before its list adds no notice of its own.
+    #[test]
+    fn a_finished_mosaic_download_without_a_list_says_so() {
+        let mut app = RustGisApp::with_sample();
+        let to = MosaicFor::active(&app);
+        let mark = app.session.notice_mark();
+        finish_mosaic_download(&mut app, to, None, true);
+        assert!(app.session.notices_since(mark).is_empty());
+        finish_mosaic_download(&mut app, to, None, false);
+        assert!(app.session.notices.iter().any(|notice| !notice.error && notice.text.contains("did not save a mosaic list")));
+        assert!(app.session.notices.iter().all(|notice| !notice.text.contains("stac.addMosaic")));
+    }
+
+    /// A list replaced while its mosaic waits (by a later download, a script or another program)
+    /// names other tiles: the waiting request says so and adds nothing.
+    #[test]
+    fn a_list_replaced_while_its_mosaic_waits_is_not_added() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("mosaic.json").display().to_string();
+        std::fs::write(&list, "first").unwrap();
+        let asked_in = app.session.map().name.clone();
+        let to = MosaicFor::active(&app);
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        add_mosaic_after_download(&mut app, &json!({"list": &list}), to);
+        assert_eq!(app.pending_mosaics.len(), 1);
+
+        std::fs::write(&list, "other").unwrap();
+        app.run("map.activate", json!({"name": asked_in})).unwrap();
+        assert!(!land(&mut app));
+        assert!(app.workflow.job.is_none() && app.pending_mosaics.is_empty());
+        assert!(app.session.notices.iter().any(|n| !n.error && n.text.contains(&list) && n.text.contains("changed or removed")));
+    }
 
     /// The desktop command dispatch starts the table export worker, rather than sorting inline.
     /// Its completion lands through the frame's export finalizer and writes the ranked rows.

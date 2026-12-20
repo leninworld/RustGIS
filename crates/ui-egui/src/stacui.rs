@@ -3330,6 +3330,21 @@ mod tests {
         );
     }
 
+    /// A download that finished after its project was closed has written its files: its list is said.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_as_mosaic_names_its_list_when_its_project_was_replaced() {
+        let (mut app, folder) = started_mosaic_download();
+        wait_for_download_worker(&app);
+        app.run("project.new", serde_json::json!({})).unwrap();
+
+        assert!(!crate::exportjob::land(&mut app));
+        let list = folder.path().join(MOSAIC_LIST);
+        assert!(list.is_file());
+        assert!(app.workflow.job.is_none(), "the mosaic must not enter the other project");
+        assert_eq!(plain_notices(&app, "stac.addMosaic", &list.display().to_string()), 1, "{:?}", app.session.notices);
+    }
+
     /// The map's raster layers by name.
     #[cfg(not(target_arch = "wasm32"))]
     fn rasters_of(app: &RustGisApp, map: &str) -> Vec<String> {
@@ -3371,7 +3386,7 @@ mod tests {
         open_preset(&mut app, Some(Preset::Sentinel2), &serde_json::Value::Null).unwrap();
         wait_for_download_worker(&app);
 
-        assert!(!crate::exportjob::land(&mut app));
+        assert!(crate::exportjob::land(&mut app), "a started mosaic asks for frames until it lands");
         assert!(app.workflow.job.is_some(), "replacing the STAC pane state must not drop the export job's request");
         land_raster_job(&mut app);
     }
@@ -3388,7 +3403,7 @@ mod tests {
         assert!(crate::exportjob::save_is_idle(&app), "the pending mosaic must not block Save");
         assert!(crate::exportjob::idle(&app).is_ok(), "the pending mosaic must not block another export");
         land_raster_job(&mut app);
-        assert!(!crate::exportjob::land(&mut app));
+        assert!(crate::exportjob::land(&mut app), "a started mosaic asks for frames until it lands");
         assert!(app.export_job.is_none() && app.workflow.job.is_some(), "the saved mosaic request starts when the slot is free");
         assert!(app.workflow.result.is_some(), "the finished run's answer still shows while the mosaic is read");
         land_raster_job(&mut app);
@@ -3403,16 +3418,60 @@ mod tests {
         app.reads_off_frame = false;
         let list = folder.path().join(MOSAIC_LIST).display().to_string();
         let answer = serde_json::json!({"list": &list});
+        app.ui.stac.error = Some("another STAC action failed".into());
+        let mark = app.session.notice_mark();
 
         let to = crate::exportjob::MosaicFor::active(&app);
         crate::exportjob::add_mosaic_after_download(&mut app, &answer, to);
 
         assert!(app.export_job.is_none() && app.workflow.job.is_none());
-        assert!(app.ui.stac.error.is_some(), "the add failure must remain visible in STAC Search");
+        assert_eq!(app.ui.stac.error.as_deref(), Some("another STAC action failed"), "the poller must not change the pane's error");
+        assert!(
+            app.session.notices_since(mark).iter().any(|notice| notice.error && notice.text.contains(&list)),
+            "the add failure's reason must be a notice: {:?}",
+            app.session.notices_since(mark)
+        );
         assert!(
             app.session.notices.iter().any(|notice| !notice.error && notice.text.contains(&list) && notice.text.contains("stac.addMosaic")),
             "the add failure must also say where the saved list can be added: {:?}",
             app.session.notices.last()
+        );
+    }
+
+    /// A synchronous answer without the promised list says why no mosaic was started.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mosaic_request_without_a_saved_list_is_said() {
+        let mut app = RustGisApp::with_sample();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"folder": "somewhere"}), to);
+        assert!(app.session.notices.iter().any(|notice| !notice.error && notice.text.contains("did not save a mosaic list")));
+    }
+
+    /// A mosaic that waited only for its map preserves the Workflows pane's earlier answer and
+    /// says its earlier error before starting clears that pane for the mosaic.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mosaic_waiting_only_for_its_map_preserves_workflow_output() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let asked_in = app.session.map().name.clone();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        app.run("map.new", serde_json::json!({"name": "Other"})).unwrap();
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"list": "missing-mosaic.json"}), to);
+
+        let kept = serde_json::json!({"kept": "earlier answer"});
+        app.workflow.result = Some(kept.clone());
+        app.workflow.error = Some("Earlier workflow failed".into());
+        let mark = app.session.notice_mark();
+        app.run("map.activate", serde_json::json!({"name": asked_in})).unwrap();
+
+        assert!(crate::exportjob::land(&mut app));
+        assert_eq!(app.workflow.result, Some(kept), "the earlier answer remains while the mosaic runs");
+        assert!(
+            app.session.notices_since(mark).iter().any(|notice| notice.error && notice.text == "Earlier workflow failed"),
+            "the earlier error must not disappear: {:?}",
+            app.session.notices_since(mark)
         );
     }
 
