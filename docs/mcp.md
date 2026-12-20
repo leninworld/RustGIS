@@ -501,7 +501,8 @@ or Shapefile in a folder of more than 10,000 entries). It can start a new projec
 session at any level. Use the desktop relay to approve requests to replace the open desktop project.
 An Import QGIS Style call by an MCP agent likewise reads only marker pictures embedded in a
 style. A QGIS project import from an attached agent with an explicit full grant follows the same
-rule. Each picture named by file is reported as `dropped.style-picture` and drawn as a circle.
+rule. A marker whose picture this leaves unread is drawn as a circle and reported as
+`dropped.style-picture`.
 
 The older standalone `--yes` option still works. It grants file, network and plugin access in a
 private session with the same file and SQL checks as `--access full`, and keeps the original
