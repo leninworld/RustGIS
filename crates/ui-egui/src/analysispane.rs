@@ -5272,6 +5272,28 @@ mod tests {
         assert_eq!((georef_entry_crs(app), app.workflow.georef[0].1[2].as_str()), (Crs::WebMercator, "-412305.13"));
     }
 
+    /// The pane claims retained points before it forgets a pending system question. Removing their owner still
+    /// drops that question without changing the table or the system its numbers use.
+    #[test]
+    fn pending_crs_question_drops_after_claim_records_removed_owner() {
+        let mut app = RustGisApp::with_sample();
+        let (owner, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": owner})).unwrap();
+        app.workflow.transform = "Affine".into();
+        type_points(&mut app);
+        georef_crs_settle(&mut app);
+        request_points_crs(&mut app, Crs::LonLat);
+        assert!(app.workflow.georef_crs_replace.is_some() && app.workflow.georef_asking());
+        app.session.map_mut().remove_layers(&[owner]);
+        georef_claim(&mut app);
+        forget_gone_georef_question(&mut app);
+
+        assert!(app.workflow.georef_crs_replace.is_none(), "the removed owner's question stayed");
+        assert!(!app.workflow.georef_asking());
+        assert_eq!(app.workflow.georef, vec![(true, ["1", "2", "3", "4"].map(String::from))]);
+        assert_eq!(georef_entry_crs(&app), Crs::WebMercator);
+    }
+
     /// #5174: after a raster removal has dropped an earlier question, a fresh Map CRS choice for its retained
     /// points asks on that map. It is dropped if another map becomes active.
     #[test]
