@@ -337,6 +337,10 @@ impl Walk {
         }) {
             return with(format!("it read {}, which is no longer there", line(&path.path)));
         }
+        let mut notes = Vec::new();
+        if let Some(path) = e.inputs.iter().find(|i| i.incomplete.is_none() && self.gone.changed(i)) {
+            notes.push(format!("It read {}, which has changed since.", line(&path.path)));
+        }
         if self.format == Format::Command && super::workflows::refused_in_script(&cmd) {
             // A script's own lines run one by one; anything else a script can't run is run by itself.
             if cmd == "script.run"
@@ -350,15 +354,13 @@ impl Walk {
                 if !undoes {
                     let nested = nested.unwrap_or_else(|| Nested::of(lines));
                     self.made.extend(nested.made);
-                    let notes = nested.drawn.then(|| view_note().to_string()).into_iter().collect();
+                    if nested.drawn {
+                        notes.push(view_note().into());
+                    }
                     return Step::Lines { notes, script: lines.to_string() };
                 }
             }
             return with("a script can't run it: run it by itself".into());
-        }
-        let mut notes = Vec::new();
-        if let Some(path) = e.inputs.iter().find(|i| i.incomplete.is_none() && self.gone.changed(i)) {
-            notes.push(format!("It read {}, which has changed since.", line(&path.path)));
         }
         if DRAWN_AT_THE_VIEW.contains(&cmd.as_str()) {
             notes.push(view_note().into());
@@ -418,10 +420,10 @@ fn written_path<'a>(id: &str, params: &'a Value) -> Option<&'a str> {
     written.map(|(_, path)| path)
 }
 
-/// How many texts in `params` are `path`.
+/// How many texts in `params` are `path`, spaces around them aside: a tool's output is trimmed.
 fn mentions(params: &Value, path: &str) -> usize {
     match params {
-        Value::String(text) => usize::from(text == path),
+        Value::String(text) => usize::from(text.trim() == path.trim()),
         Value::Array(values) => values.iter().map(|v| mentions(v, path)).sum(),
         Value::Object(keys) => keys.values().map(|v| mentions(v, path)).sum(),
         _ => 0,

@@ -281,7 +281,7 @@ fn a_session_script_records_only_nested_outputs_that_it_runs() {
         assert_eq!(answer["commands"], if format == "command" { 4 } else { 3 }, "{text}");
         assert_eq!(answer["comments"], 0, "{text}");
         assert!(!text.contains("no longer there"), "{text}");
-        assert!(text.contains("\"name\":\"Again\"") || text.contains("name=\"Again\""), "{text}");
+        assert!(text.contains(if format == "command" { "\"name\":\"Again\"" } else { "name=\"Again\"" }), "{text}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -350,6 +350,25 @@ fn a_session_script_records_only_nested_outputs_that_it_runs() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A file a `script.run`'s line read that has changed since is said above it, in either format.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_session_script_notes_a_changed_file_a_nested_line_read() {
+    for format in ["command", "python"] {
+        let dir = folder(&format!("nested-changed-{format}"));
+        let data = dir.join("points.geojson");
+        std::fs::write(&data, POINTS).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("script.run", &json!({"script": format!("layer.addData {}", json!({"path": data, "name": "Nested"}))})).unwrap();
+        std::fs::write(&data, format!("{POINTS}\n\n")).unwrap();
+        let answer = s.run("project.sessionScript", &json!({"format": format})).unwrap();
+        let text = answer["text"].as_str().unwrap();
+        assert_eq!(answer["comments"], 0, "{text}");
+        assert_eq!(text.matches("which has changed since").count(), 1, "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// The file a tool writes on a `script.run`'s line is made by the script too, but not one the same
 /// line reads as well: that line can't run without it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -372,6 +391,7 @@ fn a_session_script_counts_a_nested_tools_output_as_made() {
         (tiles(json!({"input": "Cities", "output": out})), vec![], 0),
         (tiles(json!({"input": out})), vec![], 1),
         (tiles(json!({"input": out, "output": out})), vec![read()], 2),
+        (tiles(json!({"input": out, "output": format!(" {} ", out.display())})), vec![read()], 2),
     ] {
         let mut s = Session::new(Project::default());
         s.log.push(entry("script.run", json!({"script": script}), inputs));

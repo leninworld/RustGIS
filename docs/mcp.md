@@ -481,8 +481,9 @@ an undo in the `run` format) is a comment saying why. In the standalone server's
 an ordinary file command; in the desktop app's it reads the user's log, so it asks at every level.
 Without a `path`, its answer includes `{fileName, text, commands, comments}`. With a `path`, the
 file holds the script and the answer is `{fileName, commands, comments, path}` without `text`, so a
-large script is not copied into the tool result (in the browser the file is a download, and the
-answer keeps `text`).
+large script is not copied into the tool result (in the browser nothing is written at `path`:
+the command answers with a pending download, and the answer once it is delivered keeps `text`).
+An agent that can't read files there leaves `path` out to get the script in the answer.
 An agent's call (`run_command`, each line of `run`, `run_tool`) with a key the command or tool
 doesn't read is refused before it runs, at every access level: run without that key, it could make
 part of a change that then needs Undo, on the desktop in the user's own history. A `run` script with
