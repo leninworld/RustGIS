@@ -768,8 +768,8 @@ fn georef_pick(app: &mut RustGisApp) {
         app.workflow.georef_image = None;
         return;
     };
-    // Another map or a replacement raster may share a name and grid, and a reload may give the layer another grid
-    // or other pixels on the same one.
+    // Another map or a replacement raster may share a name and grid, and a reload or another time
+    // step may give the layer another grid, or other pixels on the same one.
     let active = georef_active_raster(app);
     let pixels = active.and_then(|l| l.raster.as_ref()?.data.as_ref());
     let grid = pixels.map(|r| (r.file_grid(), r.file_pixels(), r.file_origin(), r.transform));
@@ -779,7 +779,7 @@ fn georef_pick(app: &mut RustGisApp) {
         .workflow
         .georef_image
         .as_ref()
-        .is_some_and(|((map, layer, on), pixels, ..)| (*map, *layer, on) != (target.0, target.1, &target.2) || !pixels.ptr_eq(&loaded));
+        .is_some_and(|((map, layer, on), held, ..)| (*map, *layer, on) != (target.0, target.1, &target.2) || !held.ptr_eq(&loaded));
     if other_layer {
         app.workflow.error = Some(georef_changed_error());
     }
