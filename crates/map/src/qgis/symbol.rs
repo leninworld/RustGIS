@@ -1729,6 +1729,10 @@ fn marker_image(l: Node, p: &[(String, String)], layer: &str, report: &mut Repor
                 rustgis_data::loss::LossCode::DroppedMarkerPicture
             }),
         ),
+        // Print layout shapes and lines take only a symbol's fill, stroke, width and dash
+        // (`layout::fill_of`, `layout::line_item`) and pass a fresh `tally.notes` without
+        // `read_images`; they never draw marker layers, so a picture named inside a layout symbol
+        // is drawing-only and gets a plain note rather than a loss code.
         None => ("whose image isn't read for a layout's symbol".to_string(), None),
     };
     let text = format!("{kind} {why}, drawn as circles");

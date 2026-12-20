@@ -606,10 +606,11 @@ cannot be read. This includes pictures at web addresses or network shares, pictu
 does not read, and pictures past an import or image limit. A style supplied as `qgisStyleText`
 has no folder and reads only its embedded pictures, for every caller. Markers with no picture and
 markers whose picture comes from a field or expression are plain notes instead, because they do
-not name an unread picture. An empty `base64:` value also names no picture. A picture that isn't
-read for a print layout's symbol gets a plain note instead. A raster layer does not use a vector
-style's symbols, so pictures named only by those symbols do not give this loss; the skipped note
-says that the symbols were left out.
+not name an unread picture. An empty `base64:` value also names no picture. Print layout shapes and
+lines take only a symbol's fill, stroke, width and dash (they do not draw marker layers or look up
+marker pictures), so a picture named inside a layout symbol gets a plain note instead. A raster
+layer does not use a vector style's symbols, so pictures named only by those symbols do not give
+this loss; the skipped note says that the symbols were left out.
 
 **What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 

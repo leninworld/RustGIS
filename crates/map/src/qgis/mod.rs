@@ -330,23 +330,29 @@ impl Report {
     }
 
     /// [`Self::forget_coded`] for a note said `count` times.
-    fn forget_counted(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str, count: usize) {
-        let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) else {
-            // Not listed: if said past the cap, counted in its closing note.
-            if let Some(n) = self.past.get_mut(&past_key(layer, kind, loss, text)).filter(|n| **n > 0) {
-                let gone = count.min(*n);
-                *n -= gone;
-                self.uncount_past_cap(kind, loss, gone);
-            }
-            return;
-        };
-        if let Some(note) = self.notes.get_mut(at)
-            && note.count > count
-        {
-            note.count -= count;
+    fn forget_counted(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str, mut count: usize) {
+        if count == 0 {
             return;
         }
-        self.remove_note(at);
+        if let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) {
+            if let Some(note) = self.notes.get_mut(at)
+                && note.count > count
+            {
+                note.count -= count;
+                return;
+            }
+            let listed = self.notes.get(at).map_or(0, |n| n.count);
+            self.remove_note(at);
+            count = count.saturating_sub(listed);
+        }
+        // Any remaining count was counted past the cap in its closing note.
+        if count > 0
+            && let Some(n) = self.past.get_mut(&past_key(layer, kind, loss, text)).filter(|n| **n > 0)
+        {
+            let gone = count.min(*n);
+            *n -= gone;
+            self.uncount_past_cap(kind, loss, gone);
+        }
     }
 
     /// Takes `count` notes of `kind` and `loss` back out of the closing note they were counted in

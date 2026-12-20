@@ -371,6 +371,20 @@ fn a_note_past_many_past_the_cap_can_be_withdrawn() {
     pictures.rename_layer("stem", "places");
     style.not_pictured("places", &mut pictures);
     assert!(!pictures.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", pictures.notes.last());
+    // When the same note appears both past the cap and (after a withdrawal frees a slot) in the
+    // listed notes, withdrawing a style's count removes the listed entry and the remainder from past.
+    let mut split = Report::default();
+    for i in 0..MAX_NOTES {
+        split.approximated("other", format!("note {i}"));
+    }
+    let first = read_style(&marker_qml("1", &twice), "places", &mut split).unwrap();
+    // Free two slots (the closing note plus one listed note drop `notes.len()` below `MAX_NOTES`).
+    split.forget("other", NoteKind::Approximated, "note 0");
+    split.forget("other", NoteKind::Approximated, "note 1");
+    let second = read_style(&marker_qml("1", &svg_marker("missing.svg", "")), "places", &mut split).unwrap();
+    first.not_pictured("places", &mut split);
+    second.not_pictured("places", &mut split);
+    assert!(!split.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", split.notes.last());
     // A report that never reached the cap has no closing note, and withdrawing changes nothing.
     let mut few = Report::default();
     few.approximated("a", "provisional");
