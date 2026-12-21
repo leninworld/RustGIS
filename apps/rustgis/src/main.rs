@@ -874,6 +874,15 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     None
 }
 
+/// Command-line arguments that name files, excluding options and the value after `--backend`.
+fn file_arguments(args: &[String]) -> Vec<&String> {
+    args.iter()
+        .enumerate()
+        .filter(|(i, a)| !(a.starts_with("--") || *i > 0 && args.get(i - 1).is_some_and(|p| p == "--backend")))
+        .map(|(_, a)| a)
+        .collect()
+}
+
 /// Keeps command-line arguments RustGIS can use and gives unreadable file names display text.
 /// A value after bare `--backend` keeps its position even when it isn't UTF-8: [`flag`] consumes
 /// it, rather than consuming the file after it as the value.
@@ -965,16 +974,11 @@ fn main() -> eframe::Result {
     let (_documents, document_inbox) = macos_documents::Registration::install().map_err(|e| eframe::Error::AppCreation(e.into()))?;
     let backend = flag(&args, "--backend");
     // Options and the value after `--backend` aren't files.
-    let files: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .filter(|(i, a)| !(a.starts_with("--") || *i > 0 && args.get(i - 1).is_some_and(|p| p == "--backend")))
-        .map(|(_, a)| a)
-        .collect();
+    let files = file_arguments(&args);
     // Installed plugins, before the first session lists commands and tools.
     let plugin_errors = rustgis_engine::cmd::plugins::load_installed();
     // An unreadable argument was still an attempted file: start blank as for one that fails to open.
-    let mut app = if args.iter().any(|a| a == "--sample") || files.is_empty() && unreadable_arguments.is_empty() {
+    let mut app = if args.iter().any(|a| a == "--sample") || (files.is_empty() && unreadable_arguments.is_empty()) {
         RustGisApp::with_sample()
     } else {
         RustGisApp::new(Session::new(Project::default()))
@@ -1056,12 +1060,12 @@ fn main() -> eframe::Result {
         log::warn!("{e}");
         app.session.notify(e, true);
     }
-    if let Some(notice) = {
+    if !unreadable_arguments.is_empty() {
         rustgis_ui_egui::i18n::set_current(app.chosen_lang());
-        unreadable_arguments_notice(&unreadable_arguments)
-    } {
-        log::warn!("{notice}");
-        app.session.notify(notice, true);
+        if let Some(notice) = unreadable_arguments_notice(&unreadable_arguments) {
+            log::warn!("{notice}");
+            app.session.notify(notice, true);
+        }
     }
     // Help › Check for Updates' Install and Restart, last time: did the update arrive? Not asked
     // by a second copy, started while the first is still open: it would take the note of an
@@ -1147,7 +1151,7 @@ fn main() -> eframe::Result {
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
-    use super::{backends, command_line, crash, flag, prefs, running, unreadable_arguments_notice};
+    use super::{backends, command_line, crash, file_arguments, flag, prefs, running, unreadable_arguments_notice};
     use eframe::wgpu::Backends;
 
     #[cfg(unix)]
@@ -1172,12 +1176,7 @@ mod tests {
 
         let invalid = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
         let (args, unreadable) = command_line(["--backend".into(), invalid, "a.geojson".into()]);
-        let files: Vec<&String> = args
-            .iter()
-            .enumerate()
-            .filter(|(i, a)| !(a.starts_with("--") || *i > 0 && args.get(i - 1).is_some_and(|p| p == "--backend")))
-            .map(|(_, a)| a)
-            .collect();
+        let files = file_arguments(&args);
 
         assert_eq!(flag(&args, "--backend"), Some("n�"));
         assert_eq!(files.iter().map(|file| file.as_str()).collect::<Vec<_>>(), ["a.geojson"]);
@@ -1197,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_command_line_arguments_are_named_once() {
+    fn unreadable_arguments_notice_text() {
         rustgis_ui_egui::i18n::set_current(rustgis_ui_egui::i18n::Lang::EN);
         assert_eq!(
             unreadable_arguments_notice(&["a�.geojson".into()]),
