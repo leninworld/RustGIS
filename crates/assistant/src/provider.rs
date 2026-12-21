@@ -1191,7 +1191,16 @@ fn openai_assembled(events: &[Value], strict: bool) -> Value {
             for tc in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                 let id = tc.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
                 // By its index; without one (some local servers), a new id starts a new call.
-                let i = match tc.get("index").and_then(Value::as_u64) {
+                let index = tc.get("index").and_then(Value::as_u64);
+                // Strict: an index past the 256 slots, or one that isn't a whole number, fails the
+                // reply instead of sharing slot 255 or the last call (`null` counts as no index).
+                if strict
+                    && tc.get("index").is_some_and(|v| !v.is_null())
+                    && !matches!(index.and_then(|i| usize::try_from(i).ok()), Some(i) if i < 256)
+                {
+                    return json!({"error":{"message":"Invalid Bedrock Mantle stream event."}});
+                }
+                let i = match index {
                     Some(i) => usize::try_from(i).unwrap_or(0).min(255),
                     None => match (id, calls.last()) {
                         // A call whose id comes after its first piece is still that call.
@@ -1212,7 +1221,15 @@ fn openai_assembled(events: &[Value], strict: bool) -> Value {
                     if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str).filter(|_| c.1.is_empty()) {
                         c.1.push_str(name);
                     }
-                    c.2.push_str(tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""));
+                    if let Some(arguments) = tc.pointer("/function/arguments") {
+                        let Some(arguments) = arguments.as_str() else {
+                            if strict {
+                                return json!({"error":{"message":"Invalid Bedrock Mantle stream event."}});
+                            }
+                            continue;
+                        };
+                        c.2.push_str(arguments);
+                    }
                 }
             }
             if let Some(f) = choice.get("finish_reason").filter(|f| !f.is_null()) {
