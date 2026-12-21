@@ -187,7 +187,7 @@ pub fn commands() -> Vec<C> {
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
-            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12 (graduated automatic methods, or manual with no bounds to keep on a layer read in place: a whole number; outside, refused; default 5; manual bounds set their own count), "maxClasses"?: 1..1000 (unique: how many values become classes, the rest drawn as <all other values>; default 64, or when applied again by the layer's own expression as many as its classes, from 64 to 1000), "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (1/96 inch; proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (1/96 inch; proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
+            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12 (graduated automatic methods, or manual with no bounds to keep: a whole number; outside, refused; default 5; manual bounds set their own count), "maxClasses"?: 1..1000 (unique: how many values become classes, the rest drawn as <all other values>; default 64, or when applied again by the layer's own expression as many as its classes, from 64 to 1000), "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (1/96 inch; proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (1/96 inch; proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
@@ -13192,16 +13192,8 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                 (ClassMethod::Manual, Some(b)) => Renderer::graduated_manual(&l.dataset, &rows()?, &field, &b, ramp, base)?,
                 // Manual with nothing to keep starts from the view's classes, open at both ends.
                 (ClassMethod::Manual, None) if l.is_streamed() => {
-                    let r = Renderer::graduated(
-                        &l.dataset,
-                        &rows()?,
-                        &field,
-                        automatic_graduated_class_count(p)?,
-                        method,
-                        ramp.clone(),
-                        base,
-                    )
-                    .map_err(|e| {
+                    let classes = automatic_graduated_class_count(p)?;
+                    let r = Renderer::graduated(&l.dataset, &rows()?, &field, classes, method, ramp.clone(), base).map_err(|e| {
                         // The file has values; the view read so far holds none.
                         if e == format!("'{field}' has no numeric values") {
                             format!("'{field}' has no values in the view read so far: give manual breaks, or read a view where it has some")
@@ -13221,7 +13213,8 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 _ => {
                     from_view = Some("values below or above them are drawn in the first or last class");
-                    Renderer::graduated(&l.dataset, &rows()?, &field, automatic_graduated_class_count(p)?, method, ramp, base)?
+                    let classes = automatic_graduated_class_count(p)?;
+                    Renderer::graduated(&l.dataset, &rows()?, &field, classes, method, ramp, base)?
                 }
             }
         }

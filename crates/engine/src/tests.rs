@@ -37994,6 +37994,14 @@ fn graduated_colors_checks_the_automatic_class_count() {
         assert_eq!(renderer(&s), before, "{p}");
     }
 
+    // A refused automatic count is checked before walking the rows selected by the definition
+    // query. Manual bounds below still ignore the count instead of validating it up front.
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": "continent = 'Atlantis'"})).unwrap();
+    let mut refused = graduated();
+    refused["classes"] = json!(20);
+    assert_eq!(s.run("layer.symbology", &refused), Err("classes 20: Graduated Colors takes a whole number of classes from 1 to 12".into()));
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": ""})).unwrap();
+
     for (asked, want) in [(Some(json!(1)), 1), (Some(json!(12)), 12), (Some(json!("5")), 5), (None, 5), (Some(Value::Null), 5)] {
         let mut p = graduated();
         if let Some(n) = asked {
@@ -38097,6 +38105,11 @@ fn manual_breaks_on_a_layer_read_in_place_are_open_at_both_ends() {
     assert_eq!((breaks.len(), breaks.get(..11), breaks.last(), min), (12, twelve.get(..11), Some(&OPEN_ABOVE), OPEN_BELOW));
     // Manual with no bounds to keep starts from the view's classes, open at both ends.
     s.run("layer.symbology", &json!({"layer": id, "type": "single"})).unwrap();
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": "height < 0"})).unwrap();
+    let refused =
+        s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "height", "method": "manual", "classes": 20}));
+    assert_eq!(refused, Err("classes 20: Graduated Colors takes a whole number of classes from 1 to 12".into()));
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": ""})).unwrap();
     s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "height", "method": "manual", "classes": 3})).unwrap();
     let (breaks, min, method) = classes(&s);
     assert_eq!((breaks.len(), breaks.last(), min, method), (3, Some(&OPEN_ABOVE), OPEN_BELOW, ClassMethod::Manual));

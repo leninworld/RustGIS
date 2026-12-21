@@ -5793,11 +5793,13 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     for m in methods_by_name() {
                         if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
                             let remembered = l.renderer.classes_asked();
+                            let mut params =
+                                json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "ramp": ramp.name()});
+                            if m != ClassMethod::Manual {
+                                params["classes"] = json!(asked);
+                            }
                             if app
-                                .run(
-                                    "layer.symbology",
-                                    json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "classes": asked, "ramp": ramp.name()}),
-                                )
+                                .run("layer.symbology", params)
                                 .is_ok()
                                 && m != ClassMethod::Manual
                                 && remembered > asked
@@ -13588,10 +13590,15 @@ pub(crate) mod tests {
         app.session.active_layer = Some(id);
         app.run("layer.symbology", json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval", "classes": 12}))
             .unwrap();
-        let Renderer::Graduated { classes, .. } = &mut app.session.map_mut().layer_mut(id).unwrap().renderer else {
+        let Renderer::Graduated { breaks, symbols, classes, .. } = &mut app.session.map_mut().layer_mut(id).unwrap().renderer else {
             panic!("graduated renderer expected");
         };
+        // An imported style that remembers 20 classes over 11 bounds: Manual keeps the 11.
+        breaks.remove(1);
+        symbols.remove(1);
         *classes = 20;
+        assert_eq!(breaks.len(), 11);
+        let kept = breaks.clone();
         assert_eq!(graduated_pane_class_count(&app.session.map().layer(id).unwrap().renderer), 12);
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
@@ -13612,8 +13619,9 @@ pub(crate) mod tests {
         h.get_by_label("Manual").click();
         h.run_steps(3);
         let renderer = &h.state().session.map().layer(id).unwrap().renderer;
-        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Manual, .. }), "{renderer:?}");
-        assert!(h.state().session.notices_since(mark).is_empty());
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Manual, breaks, .. } if *breaks == kept), "{renderer:?}");
+        let notices = h.state().session.notices_since(mark);
+        assert!(notices.is_empty(), "{notices:?}");
 
         h.state_mut().run("edit.undo", json!({})).unwrap();
         h.run_steps(3);
