@@ -939,6 +939,7 @@ fn tiles_in_with(
     // elevations counts its tiles that drew nothing instead ([`ElevationGaps`]).
     let pictures = matches!(src, Source::Raster { .. });
     let heights = matches!(src, Source::RasterDem { .. });
+    let elevation_views = elevation_views.unwrap_or(ElevationViews { raster: None, relief: None });
     let (tiles, from, min_z, max_z, want, z) = match src {
         Source::Raster { tiles, from, tile_size, min_zoom, max_zoom, .. }
         | Source::RasterDem { tiles, from, tile_size, min_zoom, max_zoom, .. } => {
@@ -1119,9 +1120,8 @@ fn tiles_in_with(
                     // a refused address (one a redirect led to, too) stays the drawing's error, as
                     // for any source.
                     if heights && !crate::address::is_refusal(&e) {
-                        let views = elevation_views.unwrap_or(ElevationViews { raster: Some(view), relief: None });
-                        once(&mut raster_failed, p.id, &area, views.raster);
-                        once(&mut relief_failed, p.id, &area, views.relief);
+                        once(&mut raster_failed, p.id, &area, elevation_views.raster);
+                        once(&mut relief_failed, p.id, &area, elevation_views.relief);
                         if !raster_failed.is_empty() {
                             raster_unread.get_or_insert(e.clone());
                         }
@@ -1139,9 +1139,8 @@ fn tiles_in_with(
                 } else if let Some(status_code) = cache::http_status(&e).filter(|_| visible) {
                     not_there += 1;
                     first_status.get_or_insert(status_code);
-                    let views = elevation_views.unwrap_or(ElevationViews { raster: Some(view), relief: None });
-                    once(&mut raster_no_data, p.id, &area, views.raster);
-                    once(&mut relief_no_data, p.id, &area, views.relief);
+                    once(&mut raster_no_data, p.id, &area, elevation_views.raster);
+                    once(&mut relief_no_data, p.id, &area, elevation_views.relief);
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Absent, None);
                     }
