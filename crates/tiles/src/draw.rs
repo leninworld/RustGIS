@@ -2681,7 +2681,7 @@ pub(crate) mod tests {
                         placed = next;
                         break;
                     }
-                    cache::wait(std::time::Duration::from_secs(5));
+                    cache::wait(std::time::Duration::from_secs(5)); // test-wait: the mock fetch completes on the tile cache's worker
                 }
                 let p = placed.unwrap_or_else(|| panic!("{case} {route}: still waiting or declined"));
                 assert_eq!(p.elevation, expected, "{case} {route}");
