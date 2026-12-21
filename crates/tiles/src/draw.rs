@@ -57,12 +57,21 @@ pub struct Drawn {
     pub elevation: ElevationGaps,
 }
 
-/// The elevation tiles in view (of `raster-dem` sources, drawn as hillshade or color relief) that
-/// drew nothing, so their ground is drawn flat: those the server has no data for, routine over the
-/// sea, and those that couldn't be read, a loss (#3282). These are said here rather than in a
-/// drawing's `error`.
+/// The tiles in view of `raster-dem` sources that drew nothing: those the server has no data for,
+/// routine over the sea, and those that couldn't be read, a loss (#3282). A relief layer leaves
+/// their ground flat; a plain raster layer leaves their part of its picture out. These are said
+/// here rather than in a drawing's `error`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElevationGaps {
+    /// Gaps in tiles used by a hillshade or color-relief layer.
+    pub relief: ElevationGapCounts,
+    /// Gaps in tiles used only by plain raster layers.
+    pub raster: ElevationGapCounts,
+}
+
+/// One kind of gap in tiles from `raster-dem` sources.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElevationGapCounts {
     /// Tiles the server answered it hasn't (HTTP 404 or 410).
     pub no_data: usize,
     /// Tiles that couldn't be read: a server error, a timeout, a tile that isn't a picture of
@@ -72,9 +81,8 @@ pub struct ElevationGaps {
     pub reason: Option<String>,
 }
 
-impl ElevationGaps {
-    /// Adds what another selection of elevation tiles found (`other`).
-    pub fn add(&mut self, other: ElevationGaps) {
+impl ElevationGapCounts {
+    fn add(&mut self, other: ElevationGapCounts) {
         self.no_data = self.no_data.saturating_add(other.no_data);
         self.failed = self.failed.saturating_add(other.failed);
         if self.reason.is_none() {
@@ -82,9 +90,32 @@ impl ElevationGaps {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.no_data == 0 && self.failed == 0
+    }
+}
+
+impl ElevationGaps {
+    /// Adds what another selection of elevation tiles found (`other`).
+    pub fn add(&mut self, other: ElevationGaps) {
+        self.relief.add(other.relief);
+        self.raster.add(other.raster);
+    }
+
+    /// Classifies this source's gaps as relief. A source used by both relief and raster layers is
+    /// counted once as relief.
+    fn mark_relief(&mut self) {
+        self.relief.add(std::mem::take(&mut self.raster));
+    }
+
     /// Whether every elevation tile in view drew.
     pub fn is_empty(&self) -> bool {
-        self.no_data == 0 && self.failed == 0
+        self.relief.is_empty() && self.raster.is_empty()
+    }
+
+    /// How many tiles couldn't be read, across both kinds of layer.
+    pub fn failed(&self) -> usize {
+        self.relief.failed.saturating_add(self.raster.failed)
     }
 }
 
@@ -405,11 +436,23 @@ pub(crate) fn draw_layers_outcome(
             };
             let pad = if matches!(src, Source::RasterDem { .. }) { 2.0 * frame.m_per_px } else { f64::from(pixels) * frame.m_per_px };
             let reach = Extent::new(view.min_x - pad, view.min_y - pad, view.max_x + pad, view.max_y + pad);
-            let selected = tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error, status_view.map(|sv| (src_id, sv)));
+            let mut selected =
+                tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error, status_view.map(|sv| (src_id, sv)));
             retry |= selected.retry;
             outcome.merge(selected.outcome);
             if let Some(none) = selected.absent {
                 add_error(&mut out.absent, of_source(r, src_id, none));
+            }
+            if !selected.elevation.is_empty()
+                && r.style.layers.iter().any(|candidate| {
+                    candidate.source.as_deref() == Some(src_id)
+                        && candidate.visible_at(zoom)
+                        && drawable(candidate)
+                        && matches!(candidate.kind, LayerKind::Hillshade | LayerKind::ColorRelief)
+                        && (candidate.kind != LayerKind::ColorRelief || candidate.color_relief_ramp(zoom).is_some())
+                })
+            {
+                selected.elevation.mark_relief();
             }
             out.elevation.add(selected.elevation);
             items.insert(src_id.to_string(), selected.items);
@@ -1079,7 +1122,10 @@ fn tiles_in_with(
     }
     // Stand-ins first, so the real tiles draw over their edges.
     stand_ins.extend(exact);
-    let elevation = ElevationGaps { no_data: no_data_ids.len(), failed: failed_ids.len(), reason: unread };
+    let elevation = ElevationGaps {
+        raster: ElevationGapCounts { no_data: no_data_ids.len(), failed: failed_ids.len(), reason: unread },
+        ..ElevationGaps::default()
+    };
     if let Some(reason) = first_error {
         add_error(error, format!("{omitted} tiles left out: {reason}"));
     }
@@ -2576,16 +2622,24 @@ pub(crate) mod tests {
             let Some(rest) = url.strip_prefix("https://relief-gaps.example/") else { return done(Err("http status: 404".into())) };
             let (case, _) = rest.split_once('/').unwrap_or((rest, ""));
             if rest.ends_with("style.json") {
+                let layers = if case == "mixed" {
+                    serde_json::json!([
+                        {"id": "picture", "type": "raster", "source": "dem"},
+                        {"id": "hs", "type": "hillshade", "source": "dem"}
+                    ])
+                } else {
+                    serde_json::json!([{"id": "hs", "type": "hillshade", "source": "dem"}])
+                };
                 let doc = serde_json::json!({"version": 8,
                     "sources": {"dem": {"type": "raster-dem", "maxzoom": 1,
                         "tiles": [format!("https://relief-gaps.example/{case}/{{z}}/{{x}}/{{y}}.png")]}},
-                    "layers": [{"id": "hs", "type": "hillshade", "source": "dem"}]});
+                    "layers": layers});
                 return done(Ok(doc.to_string().into_bytes()));
             }
             match case {
                 "gone" => done(Err("http status: 404".into())),
                 "retired" => done(Err("http status: 410".into())),
-                "broken" => done(Err("http status: 500".into())),
+                "broken" | "mixed" => done(Err("http status: 500".into())),
                 "garbled" => done(Ok(b"not a picture".to_vec())),
                 // A redirect to an address that is never fetched, refused by the transport.
                 "redirected" => done(Err("redirected to http://127.0.0.1/: that peer address is never fetched".into())),
@@ -2600,6 +2654,8 @@ pub(crate) mod tests {
             ("gone", true, false),
             ("retired", true, false),
             ("broken", false, true),
+            // One failed source tile used by both kinds is said once as relief, not once as each.
+            ("mixed", false, true),
             ("garbled", false, true),
             ("fine", false, false),
             ("redirected", false, false),
@@ -2616,9 +2672,10 @@ pub(crate) mod tests {
                     d = draw(&mut pm, &spec, 1.0, &frame, false);
                 }
                 assert!(!d.pending, "{case} {name}: still waiting");
-                let e = &d.elevation;
+                let e = &d.elevation.relief;
                 assert_eq!((e.no_data > 0, e.failed > 0), (no_data, failed), "{case} {name}: {e:?}");
                 assert_eq!(e.reason.is_some(), failed, "{case} {name}: {e:?}");
+                assert!(d.elevation.raster.is_empty(), "{case} {name}: {:?}", d.elevation);
                 if case == "redirected" {
                     assert!(d.error.as_deref().is_some_and(|e| e.contains("never fetched")), "{case} {name}: {:?}", d.error);
                     continue;
@@ -2666,8 +2723,8 @@ pub(crate) mod tests {
         let frame = Frame { left: -half, top: half, m_per_px: 2.0 * half / 512.0, ppp: 1.0 };
         let view = frame.extent(512, 512);
         for (case, expected) in [
-            ("gone", ElevationGaps { no_data: 1, failed: 0, reason: None }),
-            ("broken", ElevationGaps { no_data: 0, failed: 1, reason: Some("http status: 500".into()) }),
+            ("gone", ElevationGapCounts { no_data: 1, failed: 0, reason: None }),
+            ("broken", ElevationGapCounts { no_data: 0, failed: 1, reason: Some("http status: 500".into()) }),
         ] {
             let spec = test_spec(crate::source::Kind::Style, &format!("https://placed-relief-gaps.example/{case}/style.json"));
             for route in ["place_raster", "place"] {
@@ -2684,7 +2741,8 @@ pub(crate) mod tests {
                     cache::wait(std::time::Duration::from_secs(5)); // test-wait: the mock fetch completes on the tile cache's worker
                 }
                 let p = placed.unwrap_or_else(|| panic!("{case} {route}: still waiting or declined"));
-                assert_eq!(p.elevation, expected, "{case} {route}");
+                assert_eq!(p.elevation.raster, expected, "{case} {route}");
+                assert!(p.elevation.relief.is_empty(), "{case} {route}");
                 assert_eq!(p.error, None, "{case} {route}: elevation gaps are not drawing errors");
                 assert_eq!(p.absent, None, "{case} {route}: elevation gaps are not absent sources");
                 assert!(p.tiles.is_empty(), "{case} {route}: failed elevation tiles cannot be placed");

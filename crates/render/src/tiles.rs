@@ -1084,12 +1084,15 @@ pub(crate) mod tests {
             }
             // A raster layer over a raster-dem source, for straight/live placement regressions.
             if let Some(rest) = url.strip_prefix("https://live-relief-gap.test/") {
-                if rest == "style.json" {
+                if rest == "style.json" || rest == "gone-style.json" {
+                    let case = if rest == "gone-style.json" { "gone/" } else { "" };
                     let doc = serde_json::json!({"version": 8,
                         "sources": {"dem": {"type": "raster-dem", "maxzoom": 0,
-                            "tiles": ["https://live-relief-gap.test/{z}/{x}/{y}.png"]}},
+                            "tiles": [format!("https://live-relief-gap.test/{case}{{z}}/{{x}}/{{y}}.png")]}},
                         "layers": [{"id": "raster-dem-as-raster", "type": "raster", "source": "dem"}]});
                     done(Ok(doc.to_string().into_bytes()));
+                } else if rest.starts_with("gone/") {
+                    done(Err("http status: 404".into()));
                 } else {
                     done(Err("http status: 500".into()));
                 }
@@ -1970,7 +1973,11 @@ pub(crate) mod tests {
             rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
         }
         let live = live.unwrap_or_else(|| panic!("the live elevation request stays pending or declined"));
-        assert_eq!(live.elevation, rustgis_tiles::ElevationGaps { no_data: 0, failed: 1, reason: Some("http status: 500".into()) });
+        assert_eq!(
+            live.elevation.raster,
+            rustgis_tiles::ElevationGapCounts { no_data: 0, failed: 1, reason: Some("http status: 500".into()) }
+        );
+        assert!(live.elevation.relief.no_data == 0 && live.elevation.relief.failed == 0);
         assert_eq!(live.error, None, "the failed elevation tile is reported as an elevation gap");
         assert!(live.quads.is_empty(), "the failed elevation tile has no picture to place");
     }
@@ -2009,6 +2016,34 @@ pub(crate) mod tests {
                     None => assert!(notices.is_empty(), "{case} {what}: {notices:?}"),
                 }
             }
+        }
+    }
+
+    /// A plain raster layer over a raster-dem source says that the missing tile leaves its
+    /// picture out, rather than describing relief the layer does not draw (#5292).
+    #[test]
+    fn raster_dem_picture_gaps_are_said_as_raster_tiles() {
+        serve();
+        let camera =
+            Camera { center: Coord::new(0.0, 0.0), res: 2.0 * rustgis_tiles::template::HALF_WORLD / 512.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera, sky: false };
+        for (style, text, loss) in [
+            (
+                "style.json",
+                "Picture: 1 raster tile in view couldn't be read, so that part of its picture is left out (first: http status: 500)",
+                Some("dropped.raster-tiles"),
+            ),
+            ("gone-style.json", "Picture: 1 raster tile in view had no data, so that part of its picture is left out", None),
+        ] {
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.tiles.push(TileLayer::new("Picture", TileKind::Style, format!("https://live-relief-gap.test/{style}")));
+            let (rendered, said) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+            assert!(rendered.is_some());
+            let raster: Vec<_> = said.notices.iter().filter(|n| n.text.contains("raster tile")).collect();
+            let [notice] = &raster[..] else { panic!("{style}: {:#?}", said.notices) };
+            assert_eq!(notice.text, text, "{style}");
+            assert_eq!(notice.loss.map(|code| code.spec().id), loss, "{style}");
         }
     }
 
