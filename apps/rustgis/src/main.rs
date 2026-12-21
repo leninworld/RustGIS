@@ -884,6 +884,7 @@ fn file_arguments(args: &[String]) -> Vec<&String> {
 }
 
 /// Keeps command-line arguments RustGIS can use and gives unreadable file names display text.
+/// Options that aren't UTF-8 are kept as lossy text so they aren't mistaken for file names.
 /// A value after bare `--backend` keeps its position even when it isn't UTF-8: [`flag`] consumes
 /// it, rather than consuming the file after it as the value.
 fn command_line(raw: impl IntoIterator<Item = std::ffi::OsString>) -> (Vec<String>, Vec<String>) {
@@ -901,7 +902,14 @@ fn command_line(raw: impl IntoIterator<Item = std::ffi::OsString>) -> (Vec<Strin
                     backend_value = argument == "--backend";
                     args.push(argument);
                 }
-                Err(argument) => unreadable.push(argument.to_string_lossy().into_owned()),
+                Err(argument) => {
+                    let argument = argument.to_string_lossy().into_owned();
+                    if argument.starts_with("--") {
+                        args.push(argument);
+                    } else {
+                        unreadable.push(argument);
+                    }
+                }
             }
         }
     }
@@ -1179,6 +1187,20 @@ mod tests {
         let files = file_arguments(&args);
 
         assert_eq!(flag(&args, "--backend"), Some("n�"));
+        assert_eq!(files.iter().map(|file| file.as_str()).collect::<Vec<_>>(), ["a.geojson"]);
+        assert!(unreadable.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_option_is_not_set_aside_as_a_file() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let invalid = std::ffi::OsString::from_vec(vec![b'-', b'-', b'b', b'a', b'c', b'k', b'e', b'n', b'd', b'=', 0xff]);
+        let (args, unreadable) = command_line([invalid, "a.geojson".into()]);
+        let files = file_arguments(&args);
+
+        assert_eq!(flag(&args, "--backend"), Some("�"));
         assert_eq!(files.iter().map(|file| file.as_str()).collect::<Vec<_>>(), ["a.geojson"]);
         assert!(unreadable.is_empty());
     }
