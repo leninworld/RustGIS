@@ -884,7 +884,8 @@ fn file_arguments(args: &[String]) -> Vec<&String> {
 }
 
 /// Keeps command-line arguments RustGIS can use and gives unreadable file names display text.
-/// Options that aren't UTF-8 are kept as lossy text so they aren't mistaken for file names.
+/// `--name=value` options that aren't UTF-8 are kept as lossy text so they aren't mistaken for
+/// file names. Other unreadable arguments, including ones beginning with `--`, are reported.
 /// A value after bare `--backend` keeps its position even when it isn't UTF-8: [`flag`] consumes
 /// it, rather than consuming the file after it as the value.
 fn command_line(raw: impl IntoIterator<Item = std::ffi::OsString>) -> (Vec<String>, Vec<String>) {
@@ -904,7 +905,7 @@ fn command_line(raw: impl IntoIterator<Item = std::ffi::OsString>) -> (Vec<Strin
                 }
                 Err(argument) => {
                     let argument = argument.to_string_lossy().into_owned();
-                    if argument.starts_with("--") {
+                    if argument.starts_with("--") && argument.contains('=') {
                         args.push(argument);
                     } else {
                         unreadable.push(argument);
@@ -1159,7 +1160,9 @@ fn main() -> eframe::Result {
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
-    use super::{backends, command_line, crash, file_arguments, flag, prefs, running, unreadable_arguments_notice};
+    use super::{backends, crash, flag, prefs, running, unreadable_arguments_notice};
+    #[cfg(unix)]
+    use super::{command_line, file_arguments};
     use eframe::wgpu::Backends;
 
     #[cfg(unix)]
@@ -1203,6 +1206,18 @@ mod tests {
         assert_eq!(flag(&args, "--backend"), Some("�"));
         assert_eq!(files.iter().map(|file| file.as_str()).collect::<Vec<_>>(), ["a.geojson"]);
         assert!(unreadable.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_argument_starting_with_dashes_is_reported() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let invalid = std::ffi::OsString::from_vec(vec![b'-', b'-', 0xff, b'.', b'g', b'e', b'o', b'j', b's', b'o', b'n']);
+        let (args, unreadable) = command_line([invalid]);
+
+        assert!(args.is_empty());
+        assert_eq!(unreadable, ["--�.geojson"]);
     }
 
     #[cfg(unix)]
