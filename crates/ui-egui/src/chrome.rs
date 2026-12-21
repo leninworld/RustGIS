@@ -1184,6 +1184,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     let popup_open = egui::Popup::is_any_open(ctx);
     if popup_open && !typing && !text_field && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
         egui::Popup::close_all(ctx);
+        crate::inuse::drop_repeats(app, Key::Escape);
     }
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
@@ -1203,7 +1204,6 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if app.ui.history_jump.is_some()
         && app.dialogs.open.is_none()
         && !crate::crspicker::list_is_open(ctx)
-        && !popup_open
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
     {
         app.ui.history_jump = None;
@@ -1251,7 +1251,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             let wants = |k: &KeyPress| {
                 k.key == b.chord.key
                     && k.modifiers.matches_logically(b.chord.modifiers())
-                    && !(popup_open && b.chord.key == Key::Escape)
+                    && !(popup_open && b.chord.key == Key::Escape && !b.chord.command)
                     // First-person movement pauses the unmodified shortcuts, except Escape, Home and
                     // Delete, for the keys that went down on the map: elsewhere (a layout in view
                     // included) they keep their meaning.
@@ -4546,5 +4546,77 @@ mod tests {
             assert_eq!(app.dialogs.open, Some("newConnection"), "{kind}");
             assert_eq!(app.ui.connection.kind, kind);
         }
+    }
+
+    #[test]
+    fn history_jump_escape_respects_popups_and_typing() {
+        let popup_id = egui::Id::unique("test_history_jump_popup");
+        // Without typing, Escape closes the popup first and leaves the running history jump alone.
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(500.0, 200.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                shortcuts(app, ui.ctx());
+                let btn = ui.button("Menu");
+                egui::Popup::menu(&btn).id(popup_id).show(|ui| {
+                    ui.label("Item");
+                });
+            },
+            with_pending_history_step(),
+        );
+        h.run();
+        egui::Popup::open_id(&h.ctx, popup_id);
+        h.run();
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes the open popup");
+        assert!(h.state().ui.history_jump.is_some(), "closing the popup must not cancel the history jump");
+
+        // When typing is active with a popup open, the popup branch leaves Escape alone so a
+        // running history jump can still be cancelled as before.
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(500.0, 200.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                shortcuts(app, ui.ctx());
+                let btn = ui.button("Menu");
+                egui::Popup::menu(&btn).id(popup_id).show(|ui| {
+                    ui.label("Item");
+                });
+                if !egui::Popup::is_any_open(ui.ctx()) {
+                    app.ui.search.focus_pass = Some(ui.ctx().cumulative_pass_nr());
+                }
+            },
+            with_pending_history_step(),
+        );
+        egui::Popup::open_id(&h.ctx, popup_id);
+        h.key_press(Key::Escape);
+        h.step();
+        assert!(h.state().ui.history_jump.is_none(), "Escape still cancels a running history jump while typing");
+        assert!(egui::Popup::is_any_open(&h.ctx), "popup branch left Escape alone while typing");
+    }
+
+    #[test]
+    fn command_escape_shortcut_still_runs_while_popup_is_open() {
+        let mut app = RustGisApp::with_sample();
+        let before = app.ui.dark;
+        app.ui.keymap.assign(crate::keymap::Chord::parse("Mod+Escape").unwrap(), "ui.theme", Value::Null);
+        let popup_id = egui::Id::unique("test_mod_escape_popup");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(500.0, 200.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                crate::inuse::follow(app, ui.ctx());
+                shortcuts(app, ui.ctx());
+                let btn = ui.button("Menu");
+                egui::Popup::menu(&btn).id(popup_id).show(|ui| {
+                    ui.label("Item");
+                });
+            },
+            app,
+        );
+        h.run();
+        egui::Popup::open_id(&h.ctx, popup_id);
+        h.run();
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.event(egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+        h.run();
+        assert_ne!(h.state().ui.dark, before, "Mod+Escape binding still runs while a popup is open");
+        assert!(egui::Popup::is_any_open(&h.ctx), "Mod+Escape does not close the popup");
     }
 }

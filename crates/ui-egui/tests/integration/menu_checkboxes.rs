@@ -137,6 +137,46 @@ fn escape_closing_a_ribbon_menu_keeps_an_unfinished_polygon_selection() {
 }
 
 #[test]
+fn held_escape_repeat_after_closing_a_ribbon_menu_keeps_tool_and_polygon_selection() {
+    let mut app = empty_app();
+    app.ui.tab = "View".into();
+    app.run("tool.set", json!({"tool": "selectPolygon"})).unwrap();
+    let mut h = harness(app);
+    let center = h.state().map.view_rect.expect("map view").0.center();
+    click_map(&mut h, center - egui::vec2(80.0, 40.0));
+    click_map(&mut h, center + egui::vec2(80.0, 40.0));
+    assert_eq!(h.state().map.sketch_len(), 2);
+    click(&mut h, "Visual Effect");
+    assert!(egui::Popup::is_any_open(&h.ctx));
+
+    let escape = |pressed, repeat| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(escape(true, false));
+    h.run();
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes the ribbon menu");
+    assert_eq!(h.state().session.tool, Tool::SelectPolygon);
+    assert_eq!(h.state().map.sketch_len(), 2);
+
+    // Key repeats from holding Escape must not switch tools or cancel the sketch.
+    h.event(escape(true, true));
+    h.run();
+    assert_eq!(h.state().session.tool, Tool::SelectPolygon, "held Escape repeat must not switch tools");
+    assert_eq!(h.state().map.sketch_len(), 2, "held Escape repeat must not cancel the polygon selection");
+
+    // Releasing and pressing Escape again still switches back to Explore.
+    h.event(escape(false, false));
+    h.run();
+    h.event(escape(true, false));
+    h.run();
+    assert_eq!(h.state().session.tool, Tool::Explore, "a fresh Escape press still switches to Explore");
+}
+
+#[test]
 fn camera_effect_checkboxes_allow_consecutive_changes() {
     let mut app = empty_app();
     app.ui.tab = "View".into();
