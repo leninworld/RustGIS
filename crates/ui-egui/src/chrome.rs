@@ -1176,6 +1176,15 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if behind_a_dialog(app, ctx) {
         return;
     }
+    let typing = typing(app, ctx);
+    // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
+    let text_field = ctx.text_edit_focused();
+    // Close a menu before the map can read the same Escape as cancelling a sketch or drag. A
+    // field, completion menu or CRS list in the popup keeps its existing Escape behaviour.
+    let popup_open = egui::Popup::is_any_open(ctx);
+    if popup_open && !typing && !text_field && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        egui::Popup::close_all(ctx);
+    }
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
         && match ctx.memory(|m| m.focused()) {
@@ -1187,21 +1196,19 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                     && !crate::circleedit::drawing(app)
             }
         };
-    if point_dialog_owns_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if !popup_open && point_dialog_owns_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         app.dialogs.open = None;
         return;
     }
     if app.ui.history_jump.is_some()
         && app.dialogs.open.is_none()
         && !crate::crspicker::list_is_open(ctx)
+        && !popup_open
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
     {
         app.ui.history_jump = None;
     }
     crate::modeldesigner::shortcuts(app, ctx);
-    let typing = typing(app, ctx);
-    // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
-    let text_field = ctx.text_edit_focused();
     // The pane the user last pressed or scrolled in: a held key's repeats stop when it isn't the
     // pane they are held from ([`repeat_stops`]), and the clipboard keys fall back to it.
     let pane = crate::inuse::pane(app);
@@ -1244,6 +1251,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             let wants = |k: &KeyPress| {
                 k.key == b.chord.key
                     && k.modifiers.matches_logically(b.chord.modifiers())
+                    && !(popup_open && b.chord.key == Key::Escape)
                     // First-person movement pauses the unmodified shortcuts, except Escape, Home and
                     // Delete, for the keys that went down on the map: elsewhere (a layout in view
                     // included) they keep their meaning.
