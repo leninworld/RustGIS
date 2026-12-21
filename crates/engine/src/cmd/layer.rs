@@ -7655,13 +7655,12 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 part.replayed_dataset = replayed_ds.take();
             }
         }
-        let read_names: Vec<String> = parts.iter().map(|part| part.name.clone()).collect();
         // The name given names the layer, or the layers by geometry type.
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
             o.remove("name");
         }
-        let mut recorded_reports: Vec<Option<rustgis_data::ReadReport>> = Vec::new();
+        let mut recorded_reports: Vec<(String, Option<rustgis_data::ReadReport>)> = Vec::new();
         let added = add_converted_inner(
             s,
             &q,
@@ -7690,16 +7689,15 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             let live_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> =
                 live_ids
                     .iter()
-                    .enumerate()
-                    .filter_map(|(index, &id)| {
-                        let report = reports.next().flatten();
+                    .filter_map(|&id| {
+                        let (read_name, report) = reports.next().unzip();
                         s.map().layer(id).map(|l| {
                             let ds = (!l.is_streamed()).then(|| {
                                 let mut dataset = l.dataset.clone();
-                                if let Some(read_name) = read_names.get(index) {
-                                    dataset.name.clone_from(read_name);
+                                if let Some(read_name) = read_name {
+                                    dataset.name = read_name;
                                 }
-                                (dataset, report.unwrap_or_default())
+                                (dataset, report.flatten().unwrap_or_default())
                             });
                             (landed_map, id, l.instance_id(), l.dataset.features.clone(), ds)
                         })
@@ -7807,7 +7805,7 @@ fn add_converted_inner(
     label: &str,
     original: &str,
     converted: Vec<Converted>,
-    mut recorded_reports: Option<&mut Vec<Option<rustgis_data::ReadReport>>>,
+    mut recorded_reports: Option<&mut Vec<(String, Option<rustgis_data::ReadReport>)>>,
 ) -> CmdResult {
     let empty_before = super::map_is_empty(s);
     let parts = converted.len();
@@ -7872,7 +7870,7 @@ fn add_converted_inner(
         streamed |= r["streamed"].as_bool().unwrap_or(false);
         for id in r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()) {
             if let Some(reports) = recorded_reports.as_deref_mut() {
-                reports.push(part_report.clone());
+                reports.push((c.name.clone(), part_report.clone()));
             }
             if let Some(l) = s.map_mut().layer_mut(id) {
                 l.dataset.source = Some(original.to_string());
