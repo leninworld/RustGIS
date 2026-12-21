@@ -5792,7 +5792,28 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 egui::ComboBox::from_id_salt("sym_method").selected_text(tl!(method.label())).width(180.0).show_ui(ui, |ui| {
                     for m in methods_by_name() {
                         if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
-                            let _ = app.run("layer.symbology", json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "classes": asked, "ramp": ramp.name()}));
+                            let remembered = l.renderer.classes_asked();
+                            if app
+                                .run(
+                                    "layer.symbology",
+                                    json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "classes": asked, "ramp": ramp.name()}),
+                                )
+                                .is_ok()
+                                && m != ClassMethod::Manual
+                                && remembered > asked
+                            {
+                                app.session.notify(
+                                    crate::i18n::fmt(
+                                        "{layer}: its style's {remembered} classes were asked for as {asked}, the most Graduated Colors takes",
+                                        &[
+                                            ("layer", &l.name),
+                                            ("remembered", &remembered.to_string()),
+                                            ("asked", &asked.to_string()),
+                                        ],
+                                    ),
+                                    false,
+                                );
+                            }
                         }
                     }
                 }).response.labelled_by(input_label.id);
@@ -13585,6 +13606,22 @@ pub(crate) mod tests {
             app,
         );
         h.run_steps(3);
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Manual").click();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Manual, .. }), "{renderer:?}");
+        assert!(h.state().session.notices_since(mark).is_empty());
+
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::EqualInterval, .. }), "{renderer:?}");
+        assert_eq!(renderer.classes_asked(), 20);
+
+        let mark = h.state().session.notice_mark();
         h.get_by_role_and_label(Role::ComboBox, "Method").click();
         h.run_steps(3);
         h.get_by_label("Quantile").click();
@@ -13592,6 +13629,16 @@ pub(crate) mod tests {
         let renderer = &h.state().session.map().layer(id).unwrap().renderer;
         assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Quantile, .. }), "{renderer:?}");
         assert_eq!(renderer.classes_asked(), 12);
+        let notices = h.state().session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "Countries: its style's 20 classes were asked for as 12, the most Graduated Colors takes");
+
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Equal Interval").click();
+        h.run_steps(3);
+        assert!(h.state().session.notices_since(mark).is_empty());
     }
 
     /// The classes' fingerprint is worked out again only when the session's revision moves on,

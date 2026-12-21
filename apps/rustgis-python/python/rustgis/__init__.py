@@ -296,7 +296,8 @@ class Layer:
                 (colours by class) or ``"proportional"`` (symbol sizes by value).
             field: The field the colours or sizes come from (not for ``"single"``).
             **params: More ``layer.symbology`` parameters: ``classes`` (a whole number from 1 to
-                12 for automatic graduated methods; values outside that range are refused), ``method``
+                12 for automatic graduated methods, or manual with no bounds to keep on a layer
+                read in place; values outside that range are refused), ``method``
                 (``"naturalBreaks"``, ``"equalInterval"``, ``"quantile"``,
                 ``"geometricInterval"``, ``"standardDeviation"``, ``"arithmeticProgression"``,
                 ``"headTailBreaks"``, ``"manual"``),
