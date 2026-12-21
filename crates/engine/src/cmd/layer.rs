@@ -7655,6 +7655,7 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 part.replayed_dataset = replayed_ds.take();
             }
         }
+        let read_names: Vec<String> = parts.iter().map(|part| part.name.clone()).collect();
         // The name given names the layer, or the layers by geometry type.
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
@@ -7689,10 +7690,17 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             let live_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> =
                 live_ids
                     .iter()
-                    .filter_map(|&id| {
+                    .enumerate()
+                    .filter_map(|(index, &id)| {
                         let report = reports.next().flatten();
                         s.map().layer(id).map(|l| {
-                            let ds = (!l.is_streamed()).then(|| (l.dataset.clone(), report.unwrap_or_default()));
+                            let ds = (!l.is_streamed()).then(|| {
+                                let mut dataset = l.dataset.clone();
+                                if let Some(read_name) = read_names.get(index) {
+                                    dataset.name.clone_from(read_name);
+                                }
+                                (dataset, report.unwrap_or_default())
+                            });
                             (landed_map, id, l.instance_id(), l.dataset.features.clone(), ds)
                         })
                     })
