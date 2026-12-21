@@ -302,6 +302,7 @@ pub(crate) fn menu(app: &mut RustGisApp, ui: &mut egui::Ui, layer: u32, row: usi
     let (choices, more) = choices(app);
     crate::widgets::submenu(ui, tl!("Change class"), |ui| {
         ui.set_max_width(220.);
+        // widgets::submenu lays rows out without wrapping, so keep long class names and the note within the 220 pt cap as on main.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         for (value, color) in &choices {
             if class_row(ui, value, *color, current.as_ref() == Some(value)).clicked() {
