@@ -102,17 +102,6 @@ impl ElevationGaps {
         self.raster.add(other.raster);
     }
 
-    /// Classifies this source's gaps for the kinds of layer that use it. If neither kind draws
-    /// from the source, its tiles contribute nothing to the picture, so their gaps are discarded.
-    fn classify(&mut self, raster: bool, relief: bool) {
-        if relief {
-            let gaps = if raster { self.raster.clone() } else { std::mem::take(&mut self.raster) };
-            self.relief.add(gaps);
-        } else if !raster {
-            self.raster = ElevationGapCounts::default();
-        }
-    }
-
     /// Whether every elevation tile in view drew.
     pub fn is_empty(&self) -> bool {
         self.relief.is_empty() && self.raster.is_empty()
@@ -181,6 +170,13 @@ pub(crate) struct TileSelection {
     pub(crate) failures: Vec<TileFailure>,
     /// See [`Drawn::elevation`]: an elevation source's failures are counted here, not in `error`.
     pub(crate) elevation: ElevationGaps,
+}
+
+/// The parts of an elevation selection whose gaps contribute to each kind of drawn layer.
+#[derive(Clone, Copy)]
+struct ElevationViews<'a> {
+    raster: Option<&'a Extent>,
+    relief: Option<&'a Extent>,
 }
 
 /// What of a resolved style was left out, as a drawing's error (the style still draws): what
@@ -441,14 +437,9 @@ pub(crate) fn draw_layers_outcome(
             };
             let pad = if matches!(src, Source::RasterDem { .. }) { 2.0 * frame.m_per_px } else { f64::from(pixels) * frame.m_per_px };
             let reach = Extent::new(view.min_x - pad, view.min_y - pad, view.max_x + pad, view.max_y + pad);
-            let mut selected =
-                tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error, status_view.map(|sv| (src_id, sv)));
-            retry |= selected.retry;
-            outcome.merge(selected.outcome);
-            if let Some(none) = selected.absent {
-                add_error(&mut out.absent, of_source(r, src_id, none));
-            }
-            if !selected.elevation.is_empty() {
+            let border = frame.m_per_px;
+            let relief_view = Extent::new(view.min_x - border, view.min_y - border, view.max_x + border, view.max_y + border);
+            let elevation_views = if matches!(src, Source::RasterDem { .. }) {
                 let (raster, relief) = r
                     .style
                     .layers
@@ -465,7 +456,26 @@ pub(crate) fn draw_layers_outcome(
                             relief || matches!(candidate.kind, LayerKind::Hillshade | LayerKind::ColorRelief),
                         )
                     });
-                selected.elevation.classify(raster, relief);
+                Some(ElevationViews { raster: raster.then_some(view), relief: relief.then_some(&relief_view) })
+            } else {
+                None
+            };
+            let selected = tiles_in_with(
+                src,
+                &reach,
+                None,
+                frame,
+                zoom,
+                &mut out.pending,
+                &mut out.error,
+                status_view.map(|sv| (src_id, sv)),
+                false,
+                elevation_views,
+            );
+            retry |= selected.retry;
+            outcome.merge(selected.outcome);
+            if let Some(none) = selected.absent {
+                add_error(&mut out.absent, of_source(r, src_id, none));
             }
             out.elevation.add(selected.elevation);
             items.insert(src_id.to_string(), selected.items);
@@ -873,7 +883,7 @@ fn hits(f: &crate::mvt::Feature, kind: LayerKind, p: [f32; 2], reach: f32) -> bo
 fn tiles_for(src: &Source, view: &Extent, frame: &Frame, zoom: f32, errors: &mut Vec<TileFailure>) -> Vec<Item> {
     let mut pending = false;
     let mut error = None;
-    let selected = tiles_in_with(src, view, None, frame, zoom, &mut pending, &mut error, None, true);
+    let selected = tiles_in_with(src, view, None, frame, zoom, &mut pending, &mut error, None, true, None);
     for failure in selected.failures {
         add_failure(errors, failure);
     }
@@ -909,7 +919,7 @@ pub(crate) fn tiles_in(
     error: &mut Option<String>,
     status: Option<(&str, &Extent)>,
 ) -> TileSelection {
-    tiles_in_with(src, view, reach, frame, zoom, pending, error, status, false)
+    tiles_in_with(src, view, reach, frame, zoom, pending, error, status, false, Some(ElevationViews { raster: Some(view), relief: None }))
 }
 
 #[expect(clippy::too_many_arguments, reason = "tile selection carries fetch/cache extents, optional status viewport and point-edge mode")]
@@ -923,6 +933,7 @@ fn tiles_in_with(
     error: &mut Option<String>,
     status: Option<(&str, &Extent)>,
     point_edges: bool,
+    elevation_views: Option<ElevationViews<'_>>,
 ) -> TileSelection {
     // Only a source of pictures says it has no tile in view (see `none_on_the_server`); one of
     // elevations counts its tiles that drew nothing instead ([`ElevationGaps`]).
@@ -998,9 +1009,15 @@ fn tiles_in_with(
     let mut outcome = crate::status::FetchOutcome::default();
     // An elevation source's tiles in view the server hasn't, and those that failed, each once: a
     // view of the whole world places a tile again a world over.
-    let (mut no_data_ids, mut failed_ids, mut unread) = (Vec::new(), Vec::new(), None);
-    let once = |ids: &mut Vec<TileId>, id: TileId| {
-        if heights && !ids.contains(&id) {
+    let (mut raster_no_data, mut raster_failed, mut raster_unread) = (Vec::new(), Vec::new(), None);
+    let (mut relief_no_data, mut relief_failed, mut relief_unread) = (Vec::new(), Vec::new(), None);
+    let once = |ids: &mut Vec<TileId>, id: TileId, area: &Extent, counted: Option<&Extent>| {
+        if heights
+            && counted.is_some_and(|extent| {
+                area.min_x < extent.max_x && area.max_x > extent.min_x && area.min_y < extent.max_y && area.max_y > extent.min_y
+            })
+            && !ids.contains(&id)
+        {
             ids.push(id);
         }
     };
@@ -1102,8 +1119,15 @@ fn tiles_in_with(
                     // a refused address (one a redirect led to, too) stays the drawing's error, as
                     // for any source.
                     if heights && !crate::address::is_refusal(&e) {
-                        once(&mut failed_ids, p.id);
-                        unread.get_or_insert(e);
+                        let views = elevation_views.unwrap_or(ElevationViews { raster: Some(view), relief: None });
+                        once(&mut raster_failed, p.id, &area, views.raster);
+                        once(&mut relief_failed, p.id, &area, views.relief);
+                        if !raster_failed.is_empty() {
+                            raster_unread.get_or_insert(e.clone());
+                        }
+                        if !relief_failed.is_empty() {
+                            relief_unread.get_or_insert(e);
+                        }
                     } else {
                         omitted += 1;
                         first_error.get_or_insert(e);
@@ -1115,7 +1139,9 @@ fn tiles_in_with(
                 } else if let Some(status_code) = cache::http_status(&e).filter(|_| visible) {
                     not_there += 1;
                     first_status.get_or_insert(status_code);
-                    once(&mut no_data_ids, p.id);
+                    let views = elevation_views.unwrap_or(ElevationViews { raster: Some(view), relief: None });
+                    once(&mut raster_no_data, p.id, &area, views.raster);
+                    once(&mut relief_no_data, p.id, &area, views.relief);
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Absent, None);
                     }
@@ -1136,8 +1162,8 @@ fn tiles_in_with(
     // Stand-ins first, so the real tiles draw over their edges.
     stand_ins.extend(exact);
     let elevation = ElevationGaps {
-        raster: ElevationGapCounts { no_data: no_data_ids.len(), failed: failed_ids.len(), reason: unread },
-        ..ElevationGaps::default()
+        relief: ElevationGapCounts { no_data: relief_no_data.len(), failed: relief_failed.len(), reason: relief_unread },
+        raster: ElevationGapCounts { no_data: raster_no_data.len(), failed: raster_failed.len(), reason: raster_unread },
     };
     if let Some(reason) = first_error {
         add_error(error, format!("{omitted} tiles left out: {reason}"));
@@ -2723,6 +2749,79 @@ pub(crate) mod tests {
             }
         }
         cache::clear();
+    }
+
+    fn raster_dem_padding_gaps(layer: &str) {
+        let _turn = cache::turn();
+        cache::clear();
+        let png = tiny_png();
+        cache::set_fetcher(move |url, done| {
+            let Some(rest) = url.strip_prefix("https://dem-padding.example/") else {
+                return done(Err("http status: 404".into()));
+            };
+            let mut parts = rest.split('/');
+            let (Some(layer), Some(case)) = (parts.next(), parts.next()) else {
+                return done(Err("unexpected test address".into()));
+            };
+            if rest.ends_with("style.json") {
+                let doc = serde_json::json!({"version": 8,
+                    "sources": {"dem": {"type": "raster-dem", "tileSize": 256, "maxzoom": 1,
+                        "tiles": [format!("https://dem-padding.example/{layer}/{case}/{{z}}/{{x}}/{{y}}.png")]}},
+                    "layers": [{"id": "dem", "type": layer, "source": "dem"}]});
+                return done(Ok(doc.to_string().into_bytes()));
+            }
+            let x = parts.nth(1).and_then(|value| value.parse::<u32>().ok());
+            let failed_x = if case.starts_with("padding") { 1 } else { 0 };
+            if x == Some(failed_x) {
+                if case.ends_with("gone") {
+                    done(Err("http status: 404".into()));
+                } else {
+                    done(Err("http status: 500".into()));
+                }
+            } else {
+                done(Ok(png.clone()));
+            }
+        });
+
+        let nw = TileId { z: 1, x: 0, y: 0 }.extent();
+        let m_per_px = nw.width() / 256.0;
+        // Its east edge is 1.5 pixels inside 1/0/0: the two-pixel selection reaches 1/1/0,
+        // while neither the drawn pixmap nor Grid's one-pixel border does.
+        let frame = Frame { left: nw.max_x - 65.5 * m_per_px, top: nw.max_y - 96.0 * m_per_px, m_per_px, ppp: 1.0 };
+        for (case, expected) in [("padding-gone", 0), ("padding-broken", 0), ("visible-gone", 1), ("visible-broken", 1)] {
+            let spec = test_spec(crate::source::Kind::Style, &format!("https://dem-padding.example/{layer}/{case}/style.json"));
+            let mut pm = Pixmap::new(64, 64).unwrap();
+            let mut drawn = draw(&mut pm, &spec, 1.0, &frame, false);
+            for _ in 0..10 {
+                if !drawn.pending {
+                    break;
+                }
+                cache::wait(std::time::Duration::from_secs(5)); // test-wait: the mock fetch completes on the tile cache's worker
+                drawn = draw(&mut pm, &spec, 1.0, &frame, false);
+            }
+            assert!(!drawn.pending, "{layer} {case}: still waiting");
+            let gaps = if layer == "raster" { &drawn.elevation.raster } else { &drawn.elevation.relief };
+            assert_eq!(gaps.no_data, usize::from(case.ends_with("gone")) * expected, "{layer} {case}");
+            assert_eq!(gaps.failed, usize::from(case.ends_with("broken")) * expected, "{layer} {case}");
+            assert_eq!(gaps.reason.as_deref(), (expected == 1 && case.ends_with("broken")).then_some("http status: 500"), "{layer} {case}");
+            let other = if layer == "raster" { &drawn.elevation.relief } else { &drawn.elevation.raster };
+            assert_eq!(other, &ElevationGapCounts::default(), "{layer} {case}");
+        }
+        cache::clear();
+    }
+
+    /// DEM selection reaches two pixels past the view, but plain raster gap notices describe only
+    /// the pixels clipped to the pixmap (#5317).
+    #[test]
+    fn raster_dem_padding_only_raster_gaps_are_not_counted() {
+        raster_dem_padding_gaps("raster");
+    }
+
+    /// DEM selection reaches two pixels past the view, but relief gap notices describe only
+    /// Grid's one-pixel border around the pixmap (#5317).
+    #[test]
+    fn raster_dem_padding_only_relief_gaps_are_not_counted() {
+        raster_dem_padding_gaps("hillshade");
     }
 
     /// A raster layer may name a raster-dem source. When its tiles draw straight rather than as
