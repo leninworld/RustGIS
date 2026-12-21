@@ -5783,8 +5783,9 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             legend_list(app, ui, &l, t);
         }
         Renderer::Graduated { field, breaks, ramp, method, min, .. } => {
-            // Re-classing keeps the classes asked for, not the fewer some methods found.
-            let asked = l.renderer.classes_asked();
+            // Re-classing keeps the classes asked for, not the fewer some methods found. An
+            // imported style can remember more than the pane and engine allow it to create.
+            let asked = graduated_pane_class_count(&l.renderer);
             field_combo(app, ui, "Field", field, &numeric, "graduated");
             ui.horizontal(|ui| {
                 let input_label = ui.label(tl!("Method"));
@@ -5875,6 +5876,10 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         let _ = app.run("ui.saveItem", json!({"kind": "qgisStyle"}));
     }
+}
+
+fn graduated_pane_class_count(renderer: &Renderer) -> usize {
+    renderer.classes_asked().clamp(1, 12)
 }
 
 /// The Symbology pane's Diagram section (#976): a pie or bar chart of several numeric fields
@@ -13548,6 +13553,45 @@ pub(crate) mod tests {
         let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("past the first 64 values of code")), "{said:?}");
         assert_eq!(choice(&h).as_deref(), Some("64"));
+    }
+
+    /// A style imported with more classes than the pane can create still lets its Method choice
+    /// reclassify the layer, at the same upper bound as the adjacent Classes control.
+    #[test]
+    fn the_graduated_method_choice_bounds_an_imported_class_count() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Countries");
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval", "classes": 12}))
+            .unwrap();
+        let Renderer::Graduated { classes, .. } = &mut app.session.map_mut().layer_mut(id).unwrap().renderer else {
+            panic!("graduated renderer expected");
+        };
+        *classes = 20;
+        assert_eq!(graduated_pane_class_count(&app.session.map().layer(id).unwrap().renderer), 12);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Quantile").click();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Quantile, .. }), "{renderer:?}");
+        assert_eq!(renderer.classes_asked(), 12);
     }
 
     /// The classes' fingerprint is worked out again only when the session's revision moves on,

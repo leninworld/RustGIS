@@ -37975,6 +37975,52 @@ fn layer_commands_act_on_the_whole_layer_selection() {
     assert_eq!(names(&s).len(), 4);
 }
 
+#[test]
+fn graduated_colors_checks_the_automatic_class_count() {
+    use rustgis_map::Renderer;
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let renderer = |s: &Session| s.map().layer(id).unwrap().renderer.clone();
+    let graduated = || json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval"});
+
+    s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval", "classes": 3}))
+        .unwrap();
+    let before = renderer(&s);
+    for bad in [json!(20), json!(0), json!(2.6), json!(-1), json!("abc"), json!(false)] {
+        let error = format!("classes {bad}: Graduated Colors takes a whole number of classes from 1 to 12");
+        let mut p = graduated();
+        p["classes"] = bad;
+        assert_eq!(s.run("layer.symbology", &p), Err(error), "{p}");
+        assert_eq!(renderer(&s), before, "{p}");
+    }
+
+    for (asked, want) in [(Some(json!(1)), 1), (Some(json!(12)), 12), (Some(json!("5")), 5), (None, 5), (Some(Value::Null), 5)] {
+        let mut p = graduated();
+        if let Some(n) = asked {
+            p["classes"] = n;
+        }
+        s.run("layer.symbology", &p).unwrap();
+        let Renderer::Graduated { breaks, .. } = renderer(&s) else { panic!("{p}") };
+        assert_eq!(breaks.len(), want, "{p}");
+    }
+
+    let mark = s.notice_mark();
+    s.run(
+        "layer.symbology",
+        &json!({
+            "layer": id,
+            "type": "graduated",
+            "field": "pop_est",
+            "method": "manual",
+            "breaks": [10_000_000, 50_000_000],
+            "classes": 20
+        }),
+    )
+    .unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text == "Countries: classes ignored, the manual breaks make 3 classes"), "{notices:?}");
+}
+
 /// Manual classes on a layer read in place (#2497): its features are those of the last view read,
 /// so its range is unknown. The first class takes every value up to its bound and one more class
 /// every value past the last, whatever the view holds, and the classes are saved with the project.
