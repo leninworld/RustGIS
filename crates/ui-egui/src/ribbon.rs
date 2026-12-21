@@ -7026,7 +7026,7 @@ mod tests {
         h
     }
 
-    /// Settings' long Worldview menu uses the ribbon menu's solid scroll bar, and a press on that
+    /// Settings' long Worldview menu uses the ribbon menu's solid scroll bar, and a drag on that
     /// bar scrolls without closing the menu (#5274).
     #[test]
     fn the_worldview_menu_stays_open_on_its_scroll_bar() {
@@ -7043,41 +7043,53 @@ mod tests {
             RustGisApp::with_sample(),
         );
         h.run_steps(2);
-        let opener = h.get_by_label_contains("Worldview").rect();
         h.get_by_label_contains("Worldview").click();
         // Laid out once to measure the complete menu, then scrolled by `show_menu`.
         h.run_steps(4);
         // A kept or process-installed view drops "(download)". These exact matches cannot find
         // the opener, whose full label also includes "Worldview" above the worldview name.
-        let vietnam =
-            h.query_by_label("Vietnam").or_else(|| h.query_by_label("Vietnam (download)")).expect("the complete Worldview menu is open");
         let china =
             h.query_by_label("China").or_else(|| h.query_by_label("China (download)")).expect("China is a row in the open Worldview menu");
 
-        let room = (h.ctx.content_rect().bottom() - opener.bottom() - 24.0).max(120.0);
-        let body_height = vietnam.rect().bottom() - h.get_by_label("Detail").rect().top();
-        assert!(body_height > room, "the Worldview menu needs its scroll bar: {body_height} > {room}");
-
         // `show_menu` uses egui's solid scroll style, whose bar is in its own gutter beside the
-        // rows. Seven points right of a full-width row is in that gutter, not on the row.
+        // rows. Seven points right of a full-width row is on the thumb, not on the row.
         let row = china.rect();
+        let china_top_before = row.top();
         let bar = pos2(row.max.x + 7.0, row.center().y);
-        assert!(bar.x > row.right() && h.ctx.content_rect().contains(bar), "the press is beside the row and inside the window: {bar:?}");
+        let dragged = pos2(bar.x, bar.y + 80.0);
+        assert!(
+            bar.x > row.right() && h.ctx.content_rect().contains(bar) && h.ctx.content_rect().contains(dragged),
+            "the drag is beside the row and inside the window: {bar:?} to {dragged:?}"
+        );
         h.event(egui::Event::PointerMoved(bar));
         h.run();
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton {
-                pos: bar,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-            h.run();
-        }
+        h.event(egui::Event::PointerButton {
+            pos: bar,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        h.event(egui::Event::PointerMoved(dragged));
+        h.run();
+        h.event(egui::Event::PointerButton {
+            pos: dragged,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
         h.run_steps(2);
+        let china_top_after = h
+            .query_by_label("China")
+            .or_else(|| h.query_by_label("China (download)"))
+            .expect("China remains in the open Worldview menu")
+            .rect()
+            .top();
+        assert!(china_top_after < china_top_before, "the scroll-bar drag scrolls the Worldview rows upward");
         assert!(
             h.query_by_label("Vietnam").is_some() || h.query_by_label("Vietnam (download)").is_some(),
-            "a press on the Worldview menu's scroll bar keeps it open"
+            "a drag on the Worldview menu's scroll bar keeps it open"
         );
     }
 
