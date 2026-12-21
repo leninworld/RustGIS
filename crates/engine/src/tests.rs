@@ -14111,10 +14111,7 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
         .filter(|notice| notice.loss() == Some(rustgis_data::loss::LossCode::DroppedMask))
         .map(|notice| notice.text.clone())
         .collect();
-    assert_eq!(
-        notices,
-        ["1 feature or raster layer(s) were masked by the removed layer 'Lakes': their mask is taken off, so they draw whole"]
-    );
+    assert_eq!(notices, ["1 feature or raster layer(s) lost their mask when layer 'Lakes' was removed: 'Cities'; they draw whole"]);
     assert_eq!(s.map().layer_by_name("Cities").unwrap().mask, None);
     s.run("edit.undo", &Value::Null).unwrap();
     assert!(s.map().layer_by_name("Lakes").is_some());
@@ -14136,10 +14133,7 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
         .filter(|notice| notice.loss() == Some(rustgis_data::loss::LossCode::DroppedMask))
         .map(|notice| notice.text.clone())
         .collect();
-    assert_eq!(
-        notices,
-        ["1 feature or raster layer(s) were masked by the removed layer 'Lakes': their mask is taken off, so they draw whole"]
-    );
+    assert_eq!(notices, ["1 feature or raster layer(s) lost their mask when layer 'Lakes' was removed: 'Lakes'; they draw whole"]);
 
     let mut ordered = world();
     let target = ordered.map().layer_by_name("Lakes").unwrap().id;
@@ -14170,10 +14164,7 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
         .filter(|notice| notice.loss() == Some(rustgis_data::loss::LossCode::DroppedMask))
         .map(|notice| notice.text.clone())
         .collect();
-    assert_eq!(
-        notices,
-        ["1 feature or raster layer(s) were masked by the removed layer 'Lakes': their mask is taken off, so they draw whole"]
-    );
+    assert_eq!(notices, ["1 feature or raster layer(s) lost their mask when layer 'Lakes' was removed: 'Lakes'; they draw whole"]);
 }
 
 /// Removing a group containing several polygon mask layers clears every surviving layer's mask
@@ -14194,9 +14185,7 @@ fn removing_a_group_of_polygon_masks_takes_their_masks_off_once() {
         .collect();
     assert_eq!(
         notices,
-        [
-            "2 feature or raster layer(s) were masked by the removed layers 'Lakes', 'Countries': their mask is taken off, so they draw whole"
-        ]
+        ["2 feature or raster layer(s) lost their mask when layers 'Lakes', 'Countries' were removed: 'Cities', 'Rivers'; they draw whole"]
     );
     assert_eq!(
         (s.map().layer_by_name("Cities").unwrap().mask.clone(), s.map().layer_by_name("Rivers").unwrap().mask.clone()),

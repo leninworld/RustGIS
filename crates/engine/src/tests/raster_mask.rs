@@ -54,10 +54,7 @@ fn removing_a_layers_raster_mask_takes_its_mask_off_and_says_so() {
         .filter(|notice| notice.loss() == Some(rustgis_data::loss::LossCode::DroppedMask))
         .map(|notice| notice.text.clone())
         .collect();
-    assert_eq!(
-        notices,
-        ["1 feature or raster layer(s) were masked by the removed layer 'dem': their mask is taken off, so they draw whole"]
-    );
+    assert_eq!(notices, ["1 feature or raster layer(s) lost their mask when layer 'dem' was removed: 'Cities'; they draw whole"]);
     assert_eq!(masks(&s, "Cities"), (None, None));
     s.run("edit.undo", &Value::Null).unwrap();
     assert!(s.map().layer_by_name("dem").is_some());

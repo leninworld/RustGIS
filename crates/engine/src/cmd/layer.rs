@@ -13224,7 +13224,7 @@ fn layers_follow_removal(s: &mut Session, names: &[String]) {
         s.map().layers.iter().filter(|layer| layer.is_raster()).map(|layer| (layer.id, layer.name.clone())).collect();
     let removed: Vec<&String> = names.iter().collect();
     let mut named: Vec<&str> = Vec::new();
-    let mut count = 0usize;
+    let mut affected = Vec::new();
     for layer in &mut s.map_mut().layers {
         let polygon_gone = layer.mask.as_deref().is_some_and(|mask| {
             !polygon_masks.iter().any(|(id, mask)| *id == layer.id && mask.is_some_and(|mask| mask != layer.id))
@@ -13240,13 +13240,26 @@ fn layers_follow_removal(s: &mut Session, names: &[String]) {
         if raster_gone {
             layer.raster_mask = None;
         }
-        count += usize::from(polygon_gone || raster_gone);
+        if polygon_gone || raster_gone {
+            affected.push(crate::notice_text::NoticeText::format("'{name}'", [("name", layer.name.clone().into())]));
+        }
     }
+    let count = affected.len();
     let keys = [
-        "{count} feature or raster layer(s) were masked by the removed layer {names}: their mask is taken off, so they draw whole",
-        "{count} feature or raster layer(s) were masked by the removed layers {names}: their mask is taken off, so they draw whole",
+        "{count} feature or raster layer(s) lost their mask when layer {names} was removed: {layers}; they draw whole",
+        "{count} feature or raster layer(s) lost their mask when layers {names} were removed: {layers}; they draw whole",
     ];
-    if let Some(notice) = removed_notice(keys, count, &named) {
+    if count > 0 {
+        let key = if named.len() == 1 { keys[0] } else { keys[1] };
+        let names = named.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", ");
+        let notice = crate::notice_text::NoticeText::format(
+            key,
+            [
+                ("count", count.to_string().into()),
+                ("names", names.into()),
+                ("layers", crate::notice_text::NoticeText::list_capped(affected)),
+            ],
+        );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, notice);
     }
 }
