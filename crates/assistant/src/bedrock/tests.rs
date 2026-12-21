@@ -676,8 +676,8 @@ fn mantle_stream_rejects_tool_call_indices_above_the_slot_cap() {
         assert_eq!(error.detail, "Invalid Bedrock Mantle stream event.");
     }
 
-    // An index that isn't a whole number fails too; `null` is no index, as without one.
-    for index in [json!(-1), json!(1.5), json!("0")] {
+    // An index that isn't a JSON integer from 0 up fails too; `null` is no index, as without one.
+    for index in [json!(-1), json!(1.5), json!(1.0), json!("0")] {
         let body = format!("{}{end}", chunk(json!([{"index":index,"id":"c","function":{"name":"list_layers","arguments":"{}"}}])));
         let error = parse_reply(crate::Api::Mantle, &response(body.into_bytes())).unwrap_err();
         assert_eq!(error.detail, "Invalid Bedrock Mantle stream event.");

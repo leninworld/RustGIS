@@ -1164,7 +1164,8 @@ fn stream_ended(api: Api, text: &str, events: &[Value]) -> bool {
 }
 
 /// Chat Completions chunks: content and reasoning deltas, and calls whose arguments come in
-/// pieces, by index.
+/// pieces, by index. `strict` (Bedrock Mantle) answers a stream error instead of clamping an index
+/// past the 256 slots or skipping an arguments piece that isn't a string.
 fn openai_assembled(events: &[Value], strict: bool) -> Value {
     let (mut content, mut reasoning, mut finish) = (Value::Null, String::new(), Value::Null);
     let mut calls: Vec<(String, String, String, bool)> = Vec::new();
@@ -1192,8 +1193,9 @@ fn openai_assembled(events: &[Value], strict: bool) -> Value {
                 let id = tc.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
                 // By its index; without one (some local servers), a new id starts a new call.
                 let index = tc.get("index").and_then(Value::as_u64);
-                // Strict: an index past the 256 slots, or one that isn't a whole number, fails the
-                // reply instead of sharing slot 255 or the last call (`null` counts as no index).
+                // Strict: an index past the 256 slots, or one that isn't a JSON integer from 0 up
+                // (`1.0` neither), fails the reply instead of sharing slot 255 or the last call
+                // (`null` counts as no index).
                 if strict
                     && tc.get("index").is_some_and(|v| !v.is_null())
                     && !matches!(index.and_then(|i| usize::try_from(i).ok()), Some(i) if i < 256)
@@ -1221,14 +1223,11 @@ fn openai_assembled(events: &[Value], strict: bool) -> Value {
                     if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str).filter(|_| c.1.is_empty()) {
                         c.1.push_str(name);
                     }
-                    if let Some(arguments) = tc.pointer("/function/arguments") {
-                        let Some(arguments) = arguments.as_str() else {
-                            if strict {
-                                return json!({"error":{"message":"Invalid Bedrock Mantle stream event."}});
-                            }
-                            continue;
-                        };
-                        c.2.push_str(arguments);
+                    match tc.pointer("/function/arguments") {
+                        Some(Value::String(piece)) => c.2.push_str(piece),
+                        Some(_) if strict => return json!({"error":{"message":"Invalid Bedrock Mantle stream event."}}),
+                        // Not a string: read as an empty piece, as before.
+                        Some(_) | None => {}
                     }
                 }
             }
