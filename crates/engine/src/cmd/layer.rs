@@ -13184,6 +13184,7 @@ fn follow_removal(s: &mut Session, names: &[String]) {
     square_labels_follow_removal(s, names);
     layouts_follow_removal(s, names);
     pages_follow_removal(s, names);
+    layers_follow_removal(s, names);
     tiles_follow_removal(s, names);
     // A legend that left it out forgets it.
     for n in names {
@@ -13201,6 +13202,53 @@ fn removed_notice(keys: [&'static str; 2], count: usize, named: &[&str]) -> Opti
     let key = if named.len() == 1 { one } else { more };
     let names = named.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
     Some(crate::notice_text::NoticeText::format(key, [("count", count.to_string().into()), ("names", names.into())]))
+}
+
+/// After layers called `names` are removed: a feature or raster layer masked by one of them,
+/// with no compatible layer of that name left, loses its mask, so it draws whole as it is shown
+/// and saved, and isn't masked unseen by a layer of that name added later. Said once for all such
+/// layers; Undo brings their masks back with the removed layers.
+fn layers_follow_removal(s: &mut Session, names: &[String]) {
+    let polygon_masks: Vec<(u32, Option<u32>)> = s
+        .map()
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            layer.mask.as_deref().map(|mask| {
+                let mask = s.map().mask_polygon_layer(mask).map(|index| s.map().layers[index].id);
+                (layer.id, mask)
+            })
+        })
+        .collect();
+    let rasters: Vec<(u32, String)> =
+        s.map().layers.iter().filter(|layer| layer.is_raster()).map(|layer| (layer.id, layer.name.clone())).collect();
+    let removed: Vec<&String> = names.iter().collect();
+    let mut named: Vec<&str> = Vec::new();
+    let mut count = 0usize;
+    for layer in &mut s.map_mut().layers {
+        let polygon_gone = layer.mask.as_deref().is_some_and(|mask| {
+            !polygon_masks.iter().any(|(id, mask)| *id == layer.id && mask.is_some_and(|mask| mask != layer.id))
+                && reads_removed(&[mask], &removed, &mut named)
+        });
+        let raster_gone = layer.raster_mask.as_ref().is_some_and(|mask| {
+            !rasters.iter().any(|(id, name)| *id != layer.id && name.eq_ignore_ascii_case(&mask.raster))
+                && reads_removed(&[&mask.raster], &removed, &mut named)
+        });
+        if polygon_gone {
+            layer.mask = None;
+        }
+        if raster_gone {
+            layer.raster_mask = None;
+        }
+        count += usize::from(polygon_gone || raster_gone);
+    }
+    let keys = [
+        "{count} feature or raster layer(s) were masked by the removed layer {names}: their mask is taken off, so they draw whole",
+        "{count} feature or raster layer(s) were masked by the removed layers {names}: their mask is taken off, so they draw whole",
+    ];
+    if let Some(notice) = removed_notice(keys, count, &named) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, notice);
+    }
 }
 
 /// After layers called `names` are removed: a table's, chart's, colorbar's or profile's layer, and a
