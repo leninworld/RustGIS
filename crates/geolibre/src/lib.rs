@@ -2850,7 +2850,7 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
         found.extend(numbered.into_iter().map(|(i, kind, number)| (i, Some(format!("{kind}{number}")))));
         for (i, suffix) in found {
             let Some((f, bytes)) = files.get_mut(i) else { continue };
-            let name = suffix.as_ref().map_or_else(|| name.clone(), |suffix| format!("{name} {suffix}"));
+            let name = suffix.as_ref().map_or_else(|| name.clone(), |suffix| self::numbered(name, &format!(" {suffix}"), |_| false));
             let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
                 match csv_blocks(bytes) {
                     Ok(b) => b,

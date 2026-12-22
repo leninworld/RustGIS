@@ -1209,6 +1209,25 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
         [("Reduced comp1".into(), 101.0), ("Reduced comp2".into(), 102.0), ("Reduced comp10".into(), 110.0)]
     );
     assert_eq!(run("inverse_pca", "img", &[(2, 202), (1, 201)]), [("Reduced img1".into(), 201.0), ("Reduced img2".into(), 202.0)]);
+
+    let long_base = "x".repeat(MAX_OUTPUT_NAME);
+    let mut files = vec![("output_comp10.tif".into(), u32_tiff([110; 4], None, false))];
+    let job = Job {
+        tool: "principal_component_analysis".into(),
+        name: "PCA".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("output.tif".into(), long_base)],
+        crs: Crs::from_epsg(32723).unwrap(),
+        own: None,
+        first: None,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let Output::Layers(layers) = finish(&job, &mut files, &[], None).output else { panic!("layers") };
+    let OutputLayer::Raster { name, .. } = &layers[0] else { panic!("a raster") };
+    assert_eq!(name.chars().count(), MAX_OUTPUT_NAME);
+    assert!(name.ends_with(" comp10"));
 }
 
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
