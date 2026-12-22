@@ -227,7 +227,6 @@ pub(crate) fn selects_layer(name: &str, args: &Value) -> bool {
     }
 }
 
-/// The executor's strict envelope is the only input to engine planning.
 fn list_layers_params(args: &Value) -> Value {
     json!({
         "nameFilter": str_arg(args, "name_filter"),
@@ -235,6 +234,7 @@ fn list_layers_params(args: &Value) -> Value {
     })
 }
 
+/// The executor's strict envelope is the only input to engine planning.
 pub fn policy_call(call: &ToolCall) -> Result<Option<Call>, String> {
     let c = match call.name.as_str() {
         "list_layers" => Some(Call::command("info.project", list_layers_params(&call.args))),
@@ -608,21 +608,37 @@ fn run_with_budget_inner(
     if call.name == "list_layers" {
         let engine = policy_call(call)?.ok_or("missing list adapter")?;
         let params = list_layers_params(&call.args);
+        let said = Said::now(s);
+        let standalone_mcp = matches!(scope.principal(), rustgis_engine::policy::Principal::Agent { users_project: false, .. });
+        let in_memory_fallback = |s: &mut Session, scope: Scope| -> Result<Value, CmdError> {
+            s.with_scope(scope, |s| rustgis_engine::cmd::project::info_without_archive_metadata(s, &params))
+                .map_err(CmdError::from)
+                .and_then(|r| r.map_err(CmdError::from))
+        };
         let result = match permit {
             Some(p) => s.run_permitted(scope, p, &engine),
-            None => match s.review(&scope, &engine) {
-                rustgis_engine::policy::Outcome::Allowed => s.run_scoped(scope, &engine),
-                // A standalone MCP server cannot display an approval card. Its safe fallback
-                // still lists the archive as a tile layer, omitting only names stored inside it.
-                rustgis_engine::policy::Outcome::NeedsApproval(_) => {
-                    rustgis_engine::cmd::project::info_without_archive_metadata(s, &params).map_err(Into::into)
+            None if standalone_mcp => match s.review(&scope, &engine) {
+                Outcome::Allowed => s.run_scoped(scope, &engine),
+                // A standalone MCP server (including a no-access server) cannot display an approval
+                // card. Fall back to in-memory project state inside the caller's scope, emitting a
+                // notice for any archive whose source-layer names were omitted.
+                Outcome::NeedsApproval(_) => in_memory_fallback(s, scope),
+                Outcome::Refused(_)
+                    if matches!(
+                        scope.principal(),
+                        rustgis_engine::policy::Principal::Agent { access: rustgis_engine::policy::AgentAccess::Refuse, .. }
+                    ) =>
+                {
+                    in_memory_fallback(s, scope)
                 }
-                rustgis_engine::policy::Outcome::Refused(error) => return Err(error.into()),
+                Outcome::Refused(error) => return Err(error.into()),
             },
+            None => s.run_scoped(scope, &engine),
         }
         .map_err(|e| Failure::Clean(e.map_message(|e| public_error(&e))))?;
         let mut withheld = Withheld::default();
         let value = public_metadata(result, 0, &mut withheld);
+        let value = with_notice_text(value, said.notices(s).into_iter().map(public_text).collect());
         return Ok((finish_result(s, value, tokens, withheld), false));
     }
     if matches!(call.name.as_str(), "run_command" | "run_tool") {

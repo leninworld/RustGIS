@@ -2073,7 +2073,9 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
             json!({"name": lo.name, "width": lo.width, "height": lo.height, "mapFrames": frames, "elements": super::layout::element_list(lo)})
         })
         .collect();
-    Ok(json!({
+    let (tile_layers, skipped_archives) =
+        if archive_metadata { (super::tiles::list(s, true), 0) } else { super::tiles::list_without_archive_metadata(s, true) };
+    let out = json!({
         "name": s.project.name,
         "path": s.path.as_ref().map(|p| p.display().to_string()),
         "coordinateSystem": project_crs_json(&s.project),
@@ -2100,11 +2102,7 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
         // Web tile layers (XYZ, WMS, vector tiles, styles, archives), each drawn over the map layer
         // its `over` names, or under them all.
         // Their addresses lose keys and tokens: the AI Assistant sends this to its provider.
-        "tileLayers": if archive_metadata {
-            super::tiles::list(s, true)
-        } else {
-            super::tiles::list_without_archive_metadata(s, true)
-        },
+        "tileLayers": tile_layers,
         "tables": s.project.tables.iter().filter(|t| named(&t.name)).map(|t| {
             let mut v = json!({"id": t.id, "name": t.name, "rows": t.features.len(), "fields": field_list(&t.fields)});
             if let Some(o) = v.as_object_mut() {
@@ -2118,7 +2116,15 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
             v
         }).collect::<Vec<_>>(),
         "layouts": layouts,
-    }))
+    });
+    if !archive_metadata && skipped_archives > 0 {
+        let noun = if skipped_archives == 1 { "tile archive" } else { "tile archives" };
+        s.notify(
+            format!("Source-layer names of {skipped_archives} {noun} were omitted because archive metadata was not read without approval or access."),
+            false,
+        );
+    }
+    Ok(out)
 }
 
 fn list(s: &mut Session, _: &Value) -> CmdResult {

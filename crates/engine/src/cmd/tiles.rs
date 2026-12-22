@@ -118,10 +118,12 @@ pub(crate) fn list(s: &Session, redact: bool) -> Value {
 }
 
 /// The tile-layer inventory already held by the project, without opening an archive to discover
-/// its internal source-layer names. Standalone agents use this when a listing would otherwise
-/// need interactive approval that their transport cannot ask for.
-pub(crate) fn list_without_archive_metadata(s: &Session, redact: bool) -> Value {
-    list_inner(s, redact, false)
+/// its internal source-layer names, together with how many archive layers were listed without
+/// reading their metadata. Standalone agents use this when a listing would otherwise need
+/// interactive approval that their transport cannot ask for.
+pub(crate) fn list_without_archive_metadata(s: &Session, redact: bool) -> (Value, usize) {
+    let skipped = listing_indices(s.map()).count();
+    (list_inner(s, redact, false), skipped)
 }
 
 fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
