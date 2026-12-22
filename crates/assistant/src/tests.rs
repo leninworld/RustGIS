@@ -1880,7 +1880,6 @@ fn mcp_list_layers_with_local_archives_at_each_access_level() {
         ("ask", mcp::Server { access_level: Some(crate::AssistantAccess::Ask), ..mcp::Server::default() }),
         ("project", mcp::Server { access_level: Some(crate::AssistantAccess::ProjectFolder), ..mcp::Server::default() }),
         ("full", mcp::Server { access_level: Some(crate::AssistantAccess::Full), ..mcp::Server::default() }),
-        ("refuse", mcp::Server::new(false)),
         ("yes", mcp::Server::new(true)),
     ];
     for (label, server) in servers {

@@ -619,18 +619,10 @@ fn run_with_budget_inner(
             Some(p) => s.run_permitted(scope, p, &engine),
             None if standalone_mcp => match s.review(&scope, &engine) {
                 Outcome::Allowed => s.run_scoped(scope, &engine),
-                // A standalone MCP server (including a no-access server) cannot display an approval
-                // card. Fall back to in-memory project state inside the caller's scope, emitting a
-                // notice for any archive whose source-layer names were omitted.
+                // A standalone MCP server cannot display an approval card. Fall back to in-memory
+                // project state inside the caller's scope, emitting a notice for any archive whose
+                // source-layer names were not read.
                 Outcome::NeedsApproval(_) => in_memory_fallback(s, scope),
-                Outcome::Refused(_)
-                    if matches!(
-                        scope.principal(),
-                        rustgis_engine::policy::Principal::Agent { access: rustgis_engine::policy::AgentAccess::Refuse, .. }
-                    ) =>
-                {
-                    in_memory_fallback(s, scope)
-                }
                 Outcome::Refused(error) => return Err(error.into()),
             },
             None => s.run_scoped(scope, &engine),
