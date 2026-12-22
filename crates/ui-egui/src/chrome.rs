@@ -4303,7 +4303,7 @@ mod tests {
         let last = h.get_by_label("1:40,000").rect();
         assert!(last.bottom() > h.ctx.content_rect().bottom(), "the long scale list needs its scroll bar");
         let visible_height = opener.top() - first.top();
-        assert!(visible_height > 120.0, "the upward-opening menu uses the room above the bottom status bar: {visible_height}");
+        assert!(visible_height > 250.0, "the upward-opening menu uses the room above the bottom status bar: {visible_height}");
 
         // The solid bar has its own gutter: this point is beside the label row, inside the popup,
         // and low enough to be below the handle while the list is at the top.
