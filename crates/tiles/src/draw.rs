@@ -492,9 +492,11 @@ pub(crate) fn draw_layers_outcome(
                             bilinear || (is_relief && !candidate.resampling_nearest(zoom)),
                         )
                     });
+                // Gaps count over the viewport (`status_view`), not a fetch margin a picture or GPU placement reaches.
+                let counted = status_view.unwrap_or(view);
                 Some(ElevationViews {
-                    raster: raster.then_some(view),
-                    relief: relief.then_some(ReliefView { view, bilinear: relief_bilinear }),
+                    raster: raster.then_some(counted),
+                    relief: relief.then_some(ReliefView { view: counted, bilinear: relief_bilinear }),
                 })
             } else {
                 None
@@ -1060,21 +1062,11 @@ fn tiles_in_with(
     let (mut asked, mut not_there, mut first_status) = (0, 0, None);
     let mut outcome = crate::status::FetchOutcome::default();
     // An elevation source's tiles in view the server hasn't, and those that failed, each once: a
-    // view of the whole world places a tile again a world over. Relief counts Grid's one-pixel
-    // border and, with bilinear resampling, the half source texel `dem::Grid::read` blends across
-    // a tile edge when overzoomed.
-    let relief_extent = elevation_views.relief.map(|relief| {
-        let mut border = frame.m_per_px;
-        if relief.bilinear
-            && let Source::RasterDem { tile_size, .. } = src
-        {
-            let src_px = TileId::span(z) / f64::from((*tile_size).max(1));
-            border = border.max(0.5 * frame.m_per_px + 0.5 * src_px);
-        }
-        Extent::new(relief.view.min_x - border, relief.view.min_y - border, relief.view.max_x + border, relief.view.max_y + border)
-    });
+    // view of the whole world places a tile again a world over. Relief candidates are held until
+    // the loop finishes so a bilinear border can take its source texel size from a ready decoded
+    // tile rather than only the declared `tile_size`.
     let mut raster_gaps = GapTally::default();
-    let mut relief_gaps = GapTally::default();
+    let mut relief_candidates: Vec<(TileId, Extent, Option<String>)> = Vec::new();
     // A missing tile is stood in for by its nearest ancestor in the cache and, for raster tiles,
     // by its children in the cache, the ancestor only in the quarters they leave: zooming in, the
     // tiles of the zoom being passed through are often missing while those of the zoom it ends
@@ -1174,7 +1166,9 @@ fn tiles_in_with(
                     // for any source.
                     if heights && !crate::address::is_refusal(&e) {
                         raster_gaps.record(p.id, &area, elevation_views.raster, Some(&e));
-                        relief_gaps.record(p.id, &area, relief_extent.as_ref(), Some(&e));
+                        if elevation_views.relief.is_some() {
+                            relief_candidates.push((p.id, area, Some(e)));
+                        }
                     } else {
                         omitted += 1;
                         first_error.get_or_insert(e);
@@ -1188,7 +1182,9 @@ fn tiles_in_with(
                     first_status.get_or_insert(status_code);
                     if heights {
                         raster_gaps.record(p.id, &area, elevation_views.raster, None);
-                        relief_gaps.record(p.id, &area, relief_extent.as_ref(), None);
+                        if elevation_views.relief.is_some() {
+                            relief_candidates.push((p.id, area, None));
+                        }
                     }
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Absent, None);
@@ -1209,6 +1205,41 @@ fn tiles_in_with(
     }
     // Stand-ins first, so the real tiles draw over their edges.
     stand_ins.extend(exact);
+    let mut relief_gaps = GapTally::default();
+    if let Some(relief) = elevation_views.relief
+        && !relief_candidates.is_empty()
+    {
+        let (mut border_x, mut border_y) = (frame.m_per_px, frame.m_per_px);
+        if relief.bilinear
+            && let Source::RasterDem { tile_size, .. } = src
+        {
+            let fallback = TileId::span(z) / f64::from((*tile_size).max(1));
+            let (mut texel_x, mut texel_y) = (0.0f64, 0.0f64);
+            for it in &stand_ins {
+                if let Payload::Image(pm) = &*it.payload
+                    && pm.width() > 0
+                    && pm.height() > 0
+                    && it.at.width() > 0.0
+                    && it.at.height() > 0.0
+                {
+                    texel_x = texel_x.max(it.at.width() / f64::from(pm.width()));
+                    texel_y = texel_y.max(it.at.height() / f64::from(pm.height()));
+                }
+            }
+            let (tx, ty) = if texel_x > 0.0 && texel_y > 0.0 { (texel_x, texel_y) } else { (fallback, fallback) };
+            border_x = border_x.max(0.5 * frame.m_per_px + 0.5 * tx);
+            border_y = border_y.max(0.5 * frame.m_per_px + 0.5 * ty);
+        }
+        let relief_extent = Extent::new(
+            relief.view.min_x - border_x,
+            relief.view.min_y - border_y,
+            relief.view.max_x + border_x,
+            relief.view.max_y + border_y,
+        );
+        for (id, area, reason) in relief_candidates {
+            relief_gaps.record(id, &area, Some(&relief_extent), reason.as_deref());
+        }
+    }
     let elevation = ElevationGaps { relief: relief_gaps.into_counts(), raster: raster_gaps.into_counts() };
     if let Some(reason) = first_error {
         add_error(error, format!("{omitted} tiles left out: {reason}"));
@@ -3015,6 +3046,137 @@ pub(crate) mod tests {
             let p = placed.unwrap_or_else(|| panic!("{case}: still waiting or declined"));
             assert_eq!(p.elevation.raster, expected, "{case}");
             assert_eq!(p.elevation.relief, ElevationGapCounts::default(), "{case}");
+        }
+        cache::clear();
+    }
+
+    /// Bilinear relief gap filtering uses the decoded image's texel width when a tile is ready,
+    /// not only the source's declared `tileSize` (#5317).
+    #[test]
+    fn bilinear_relief_border_uses_decoded_texel_size() {
+        let _turn = cache::turn();
+        cache::clear();
+        let png_256 = solid_png(256, [128, 0, 0, 255]);
+        let png_512 = solid_png(512, [128, 0, 0, 255]);
+        cache::set_fetcher(move |url, done| {
+            let Some(rest) = url.strip_prefix("https://dem-texel-size.example/") else {
+                return done(Err("http status: 404".into()));
+            };
+            let mut parts = rest.split('/');
+            let Some(case) = parts.next() else {
+                return done(Err("unexpected test address".into()));
+            };
+            if rest.ends_with("style.json") {
+                let tile_size = if case == "declared-512-actual-256" { 512 } else { 256 };
+                let doc = serde_json::json!({"version": 8,
+                    "sources": {"dem": {"type": "raster-dem", "encoding": "terrarium", "tileSize": tile_size, "maxzoom": 1,
+                        "tiles": [format!("https://dem-texel-size.example/{case}/{{z}}/{{x}}/{{y}}.png")]}},
+                    "layers": [{"id": "hs", "type": "hillshade", "source": "dem"}]});
+                return done(Ok(doc.to_string().into_bytes()));
+            }
+            let x = parts.nth(1).and_then(|value| value.parse::<u32>().ok());
+            if x == Some(1) {
+                done(Err("http status: 500".into()))
+            } else if case == "declared-512-actual-256" {
+                done(Ok(png_256.clone()))
+            } else {
+                done(Ok(png_512.clone()))
+            }
+        });
+
+        let nw = TileId { z: 1, x: 0, y: 0 }.extent();
+        let m_per_px = nw.width() / 1024.0;
+        // East edge is 1.75 frame pixels west of 1/1/0: a 256-px tile has a 4-frame-px source
+        // texel (border 2.5 frame px > 1.75 -> sampled and counted), while a 512-px tile has a
+        // 2-frame-px source texel (border 1.5 frame px < 1.75 -> unread and excluded).
+        let frame = Frame { left: nw.max_x - 65.75 * m_per_px, top: nw.max_y - 96.0 * m_per_px, m_per_px, ppp: 1.0 };
+        for (case, expected_failed) in [("declared-512-actual-256", 1), ("declared-256-actual-512", 0)] {
+            let spec = test_spec(crate::source::Kind::Style, &format!("https://dem-texel-size.example/{case}/style.json"));
+            let mut pm = Pixmap::new(64, 64).unwrap();
+            let mut drawn = draw(&mut pm, &spec, 1.0, &frame, false);
+            for _ in 0..10 {
+                if !drawn.pending {
+                    break;
+                }
+                cache::wait(std::time::Duration::from_secs(5)); // test-wait: the mock fetch completes on the tile cache's worker
+                drawn = draw(&mut pm, &spec, 1.0, &frame, false);
+            }
+            assert!(!drawn.pending, "{case}: still waiting");
+            assert_eq!(drawn.elevation.relief.failed, expected_failed, "{case}");
+        }
+        cache::clear();
+    }
+
+    /// On the prepared-picture placement path (`place` -> `picture::cover` -> `draw_layers_outcome`),
+    /// raster and relief gaps on a `raster-dem` source count over `status_view`, not the wider
+    /// off-screen fetch margin (#5317).
+    #[test]
+    fn place_excludes_margin_only_picture_dem_gaps() {
+        let _turn = cache::turn();
+        cache::clear();
+        let png = solid_png(256, [128, 0, 0, 255]);
+        cache::set_fetcher(move |url, done| {
+            let Some(rest) = url.strip_prefix("https://dem-picture-margin.example/") else {
+                return done(Err("http status: 404".into()));
+            };
+            let mut parts = rest.split('/');
+            let Some(case) = parts.next() else {
+                return done(Err("unexpected test address".into()));
+            };
+            if rest.ends_with("style.json") {
+                let doc = serde_json::json!({"version": 8,
+                "sources": {"dem": {"type": "raster-dem", "encoding": "terrarium", "tileSize": 256, "maxzoom": 1,
+                    "tiles": [format!("https://dem-picture-margin.example/{case}/{{z}}/{{x}}/{{y}}.png")]}},
+                "layers": [
+                    {"id": "hs", "type": "hillshade", "source": "dem"},
+                    {"id": "img", "type": "raster", "source": "dem"}
+                ]});
+                return done(Ok(doc.to_string().into_bytes()));
+            }
+            let x = parts.nth(1).and_then(|value| value.parse::<u32>().ok());
+            let failed_x = if case.starts_with("margin") { 1 } else { 0 };
+            if x == Some(failed_x) {
+                if case.ends_with("gone") {
+                    done(Err("http status: 404".into()));
+                } else {
+                    done(Err("http status: 500".into()));
+                }
+            } else {
+                done(Ok(png.clone()));
+            }
+        });
+
+        let half = crate::template::HALF_WORLD;
+        let nw = TileId { z: 1, x: 0, y: 0 }.extent();
+        let ne = TileId { z: 1, x: 1, y: 0 }.extent();
+        let frame = Frame { left: nw.min_x, top: nw.max_y, m_per_px: 2.0 * half / 512.0, ppp: 1.0 };
+        let screen = Extent::new(
+            nw.min_x + nw.width() * 0.25,
+            nw.min_y + nw.height() * 0.25,
+            nw.max_x - nw.width() * 0.25,
+            nw.max_y - nw.height() * 0.25,
+        );
+        let fetch = Extent::new(screen.min_x, screen.min_y, ne.min_x + ne.width() * 0.25, screen.max_y);
+
+        for (case, expected) in [
+            ("margin-gone", ElevationGapCounts::default()),
+            ("margin-broken", ElevationGapCounts::default()),
+            ("screen-gone", ElevationGapCounts { no_data: 1, failed: 0, reason: None }),
+            ("screen-broken", ElevationGapCounts { no_data: 0, failed: 1, reason: Some("http status: 500".into()) }),
+        ] {
+            let spec = test_spec(crate::source::Kind::Style, &format!("https://dem-picture-margin.example/{case}/style.json"));
+            let mut placed = None;
+            for _ in 0..10 {
+                let next = place(&spec, 1.0, &frame, &fetch, &fetch, None, &screen);
+                if next.as_ref().is_some_and(|p| !p.pending) {
+                    placed = next;
+                    break;
+                }
+                cache::wait(std::time::Duration::from_secs(5)); // test-wait: the mock fetch completes on the tile cache's worker
+            }
+            let p = placed.unwrap_or_else(|| panic!("{case}: still waiting or declined"));
+            assert_eq!(p.elevation.raster, expected, "{case}");
+            assert_eq!(p.elevation.relief, expected, "{case}");
         }
         cache::clear();
     }
