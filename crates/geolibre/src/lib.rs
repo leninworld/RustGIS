@@ -1705,7 +1705,8 @@ fn output_name(spec: &ToolSpec, params: &Value, notes: &mut Vec<Note>) -> Result
 
 /// `base` with `suffix` (one output's own name) after it, or, while `taken` claims that, the
 /// first with ` 2`, ` 3`… after the suffix that it doesn't. Each fits [`MAX_OUTPUT_NAME`]
-/// characters by cutting `base`, never the suffix or the number.
+/// characters by cutting `base` first; when the suffix (with any counter) alone exceeds
+/// [`MAX_OUTPUT_NAME`], its trailing [`MAX_OUTPUT_NAME`] characters are kept.
 fn numbered(base: &str, suffix: &str, taken: impl Fn(&str) -> bool) -> String {
     let fit = |tail: &str| -> String {
         let tail_len = tail.chars().count();
@@ -2834,6 +2835,8 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
     messages.extend(lines.into_iter().take(40).map(str::to_string));
 
     let mut layers = Vec::new();
+    let mut used_names: Vec<String> = Vec::new();
+    let mut shortened_names = 0usize;
     for (file, name) in &job.outputs {
         // A tool may pick its own extension (a shapefile for a vector output).
         let stem = Path::new(file).file_stem();
@@ -2844,22 +2847,30 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
             })
         });
         let mut found: Vec<(usize, Option<String>)> = found.into_iter().map(|i| (i, None)).collect();
-        let mut numbered: Vec<(usize, String, String)> = files
+        let mut numbered_files: Vec<(usize, &str, String)> = files
             .iter()
             .enumerate()
             .filter(|(_, (f, _))| Path::new(f).extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj"))
-            .filter_map(|(i, (f, _))| numbered_output(&job.tool, file, f).map(|(kind, number)| (i, kind.to_string(), number.to_string())))
+            .filter_map(|(i, (f, _))| numbered_output(&job.tool, file, f).map(|(kind, number)| (i, kind, number.to_string())))
             .collect();
-        numbered.sort_by(|(_, _, a), (_, _, b)| numeric_text_cmp(a, b));
-        found.extend(numbered.into_iter().map(|(i, kind, number)| (i, Some(format!("{kind}{number}")))));
+        numbered_files.sort_by(|(_, _, a), (_, _, b)| numeric_text_cmp(a, b));
+        found.extend(numbered_files.into_iter().map(|(i, kind, number)| (i, Some(format!("{kind}{number}")))));
         for (i, suffix) in found {
             let Some((f, bytes)) = files.get_mut(i) else { continue };
-            let name = suffix.as_ref().map_or_else(|| name.clone(), |suffix| self::numbered(name, &format!(" {suffix}"), |_| false));
+            let (layer_name, was_shortened) = match suffix.as_deref() {
+                None => (name.clone(), false),
+                Some(suffix) => {
+                    let suffix_text = format!(" {suffix}");
+                    let chosen = numbered(name, &suffix_text, |candidate| used_names.iter().any(|u| u.eq_ignore_ascii_case(candidate)));
+                    let unclipped = chosen.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with(&suffix_text));
+                    (chosen, !unclipped)
+                }
+            };
             let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
                 match csv_blocks(bytes) {
                     Ok(b) => b,
                     Err(e) => {
-                        messages.push(format!("{name}: {e}"));
+                        messages.push(format!("{layer_name}: {e}"));
                         continue;
                     }
                 }
@@ -2868,10 +2879,14 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
             };
             let mut emptied = 0;
             if blocks.len() < 2 {
-                if let Some(l) = load_csv_part(f, bytes, &name, job, dir, &mut messages, &mut losses, &mut emptied) {
+                if let Some(l) = load_csv_part(f, bytes, &layer_name, job, dir, &mut messages, &mut losses, &mut emptied) {
                     layers.push(l);
+                    used_names.push(layer_name.clone());
+                    if was_shortened {
+                        shortened_names += 1;
+                    }
                 }
-                emptied_note(&name, emptied, &mut losses);
+                emptied_note(&layer_name, emptied, &mut losses);
                 continue;
             }
             // A report made of tables of different widths (Generalized Linear Regression's model
@@ -2882,7 +2897,7 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
             // one that wasn't read has said why.
             let (mut given, mut read) = (Vec::new(), Vec::new());
             for (i, block) in blocks.iter().enumerate() {
-                let block_name = if i == 0 { name.clone() } else { block_name(&name, bytes, block, &given) };
+                let block_name = if i == 0 { layer_name.clone() } else { block_name(&layer_name, bytes, block, &given) };
                 let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
                 if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
                     layers.push(l);
@@ -2890,11 +2905,19 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
                 }
                 given.push(block_name);
             }
-            emptied_note(&name, emptied, &mut losses);
+            emptied_note(&layer_name, emptied, &mut losses);
             if !read.is_empty() {
-                messages.push(blocks_note(&name, blocks.len(), &read));
+                used_names.extend(read.iter().cloned());
+                if was_shortened {
+                    shortened_names += 1;
+                }
+                messages.push(blocks_note(&layer_name, blocks.len(), &read));
             }
         }
+    }
+    if shortened_names > 0 {
+        let what = if shortened_names == 1 { "output name was" } else { "output names were" };
+        messages.push(format!("{}: {shortened_names} numbered {what} cut to fit within {MAX_OUTPUT_NAME} characters", job.name));
     }
     // Statistics and other results the tool returns rather than writes (paths of the outputs,
     // which came back as layers, are left out).

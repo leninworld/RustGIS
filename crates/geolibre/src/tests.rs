@@ -1224,10 +1224,17 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
         notes: Vec::new(),
         staging: None,
     };
-    let Output::Layers(layers) = finish(&job, &mut files, &[], None).output else { panic!("layers") };
+    let result = finish(&job, &mut files, &[], None);
+    let Output::Layers(layers) = result.output else { panic!("layers") };
     let OutputLayer::Raster { name, .. } = &layers[0] else { panic!("a raster") };
     assert_eq!(name.chars().count(), MAX_OUTPUT_NAME);
     assert!(name.ends_with(" comp10"));
+    assert!(result.losses.is_empty(), "{:?}", result.losses);
+    assert!(
+        result.messages.iter().any(|m| m.contains("1 numbered output name was cut to fit within 200 characters")),
+        "{:?}",
+        result.messages
+    );
 
     let huge_digits_1 = format!("{}1", "9".repeat(MAX_OUTPUT_NAME));
     let huge_digits_2 = format!("{}2", "9".repeat(MAX_OUTPUT_NAME));
@@ -1235,13 +1242,41 @@ fn pca_numbered_rasters_all_come_back_in_numeric_order() {
         (format!("output_comp{huge_digits_1}.tif"), u32_tiff([110; 4], None, false)),
         (format!("output_comp{huge_digits_2}.tif"), u32_tiff([111; 4], None, false)),
     ];
-    let Output::Layers(layers) = finish(&job, &mut files, &[], None).output else { panic!("layers") };
+    let result = finish(&job, &mut files, &[], None);
+    let Output::Layers(layers) = result.output else { panic!("layers") };
     assert_eq!(layers.len(), 2);
     let OutputLayer::Raster { name: name1, .. } = &layers[0] else { panic!("a raster") };
     let OutputLayer::Raster { name: name2, .. } = &layers[1] else { panic!("a raster") };
     assert_eq!(name1.chars().count(), MAX_OUTPUT_NAME);
     assert_eq!(name2.chars().count(), MAX_OUTPUT_NAME);
     assert_ne!(name1, name2);
+    assert!(
+        result.messages.iter().any(|m| m.contains("2 numbered output names were cut to fit within 200 characters")),
+        "{:?}",
+        result.messages
+    );
+
+    // Oversized numbers that differ only in their discarded leading digit still get distinct names.
+    let shared_tail_1 = format!("1{}", "0".repeat(MAX_OUTPUT_NAME));
+    let shared_tail_2 = format!("2{}", "0".repeat(MAX_OUTPUT_NAME));
+    let mut files = vec![
+        (format!("output_comp{shared_tail_1}.tif"), u32_tiff([112; 4], None, false)),
+        (format!("output_comp{shared_tail_2}.tif"), u32_tiff([113; 4], None, false)),
+    ];
+    let result = finish(&job, &mut files, &[], None);
+    let Output::Layers(layers) = result.output else { panic!("layers") };
+    assert_eq!(layers.len(), 2);
+    let OutputLayer::Raster { name: name1, .. } = &layers[0] else { panic!("a raster") };
+    let OutputLayer::Raster { name: name2, .. } = &layers[1] else { panic!("a raster") };
+    assert_eq!(name1.chars().count(), MAX_OUTPUT_NAME);
+    assert_eq!(name2.chars().count(), MAX_OUTPUT_NAME);
+    assert_ne!(name1, name2);
+    assert!(name2.ends_with(" 2"), "{name2}");
+    assert!(
+        result.messages.iter().any(|m| m.contains("2 numbered output names were cut to fit within 200 characters")),
+        "{:?}",
+        result.messages
+    );
 }
 
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
