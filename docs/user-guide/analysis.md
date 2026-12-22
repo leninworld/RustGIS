@@ -156,6 +156,14 @@ match literally; surrounding whitespace is ignored. For example:
 For a month, day or 24-hour clock written with one or two digits, use `%-m`, `%-d` or `%-H`.
 Each reads up to two digits; separate these fields with punctuation or spaces. The fixed-width
 `%m`, `%d` and `%H` keep their meaning, including in compact patterns such as `%m%d%Y`.
+For example, paste this complete line into **Analyze › Script** to read month first:
+
+```text
+edit.convertField {"layer":"Permits","field":"issued","type":"date","format":"%-m/%-d/%Y"}
+```
+
+Put `"table"` in place of `"layer"` for a standalone table. The pattern `%-m/%-d/%Y`
+reads month first; use `%-d/%-m/%Y` for day first.
 `%I` reads a one- or two-digit 12-hour clock (1 to 12), paired with `%p` for case-insensitive
 `AM` or `PM`: 12 AM is midnight and 12 PM is noon. Do not combine it with `%H` or `%-H`.
 The dialog offers **M/D/YYYY h:MM:SS AM/PM** for text such as `6/23/2021 5:00:00 AM`:
