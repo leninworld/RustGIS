@@ -1708,7 +1708,11 @@ fn output_name(spec: &ToolSpec, params: &Value, notes: &mut Vec<Note>) -> Result
 /// characters by cutting `base`, never the suffix or the number.
 fn numbered(base: &str, suffix: &str, taken: impl Fn(&str) -> bool) -> String {
     let fit = |tail: &str| -> String {
-        let room = MAX_OUTPUT_NAME.saturating_sub(tail.chars().count());
+        let tail_len = tail.chars().count();
+        if tail_len > MAX_OUTPUT_NAME {
+            return tail.chars().skip(tail_len - MAX_OUTPUT_NAME).collect();
+        }
+        let room = MAX_OUTPUT_NAME - tail_len;
         base.chars().take(room).chain(tail.chars()).collect()
     };
     let mut name = fit(suffix);
