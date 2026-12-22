@@ -1670,6 +1670,17 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
         Some(f) => Some(gcp_file::Format::parse(f).ok_or_else(|| format!("unknown format '{f}': give points, iiif or csv"))?),
         None => None,
     };
+    const MAX_PAGE_POINTS: usize = 100;
+    let page = if paging_requested(p) {
+        let offset = page_number(p, "offset", 0, usize::MAX, "a whole number (zero-based point offset)")?;
+        let limit = page_number(p, "limit", MAX_PAGE_POINTS, MAX_PAGE_POINTS, "a whole number from 1 to 100")?;
+        if limit == 0 {
+            return Err("limit must be a whole number from 1 to 100".into());
+        }
+        Some((offset, limit))
+    } else {
+        None
+    };
     let loaded = gcp_file::read(text, format)?;
     for note in loaded.notes {
         s.say(note);
@@ -1681,38 +1692,34 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
             "the file gives no coordinate system: its numbers are read in the system the points are given in",
         ));
     }
-    let points: Vec<Value> = loaded.points.iter().map(|g| json!([g.col, g.row, g.x, g.y, g.on])).collect();
+    let total_points = loaded.points.len();
     let target = loaded.target_size.map(|(width, height)| json!({"width": width, "height": height}));
-    let answer = || {
-        json!({
-            "format": loaded.format.id(),
-            "count": points.len(),
-            "points": points.clone(),
-            // A system built from a definition is answered as the definition it was read from, which `Crs::parse` reads back as
-            // that system: its PROJ string has lost the units and axes, and `Crs::parse` refuses one that names a grid.
-            "crs": loaded.crs.clone().map(Crs::definition_or_code),
-            "transformation": loaded.transformation,
-            "target": target,
-        })
+    let (slice, page_bounds) = match page {
+        None => (&loaded.points[..], None),
+        Some((offset, limit)) => {
+            let offset = offset.min(total_points);
+            let end = offset.saturating_add(limit).min(total_points);
+            (&loaded.points[offset..end], Some((offset, end)))
+        }
     };
-    let paged = paging_requested(p);
-    if !paged {
-        return Ok(answer());
-    }
-    const MAX_PAGE_POINTS: usize = 100;
-    let offset = page_number(p, "offset", 0, usize::MAX, "a whole number (zero-based point offset)")?.min(points.len());
-    let limit = page_number(p, "limit", MAX_PAGE_POINTS, MAX_PAGE_POINTS, "a whole number from 1 to 100")?;
-    if limit == 0 {
-        return Err("limit must be a whole number from 1 to 100".into());
-    }
-    let end = offset.saturating_add(limit).min(points.len());
-    let mut out = answer();
-    out["points"] = json!(&points[offset..end]);
-    out["offset"] = json!(offset);
-    out["total_points"] = json!(points.len());
-    out["truncated"] = json!(offset > 0 || end < points.len());
-    if end < points.len() {
-        out["next_offset"] = json!(end);
+    let points: Vec<Value> = slice.iter().map(|g| json!([g.col, g.row, g.x, g.y, g.on])).collect();
+    let mut out = json!({
+        "format": loaded.format.id(),
+        "count": total_points,
+        "points": points,
+        // A system built from a definition is answered as the definition it was read from, which `Crs::parse` reads back as
+        // that system: its PROJ string has lost the units and axes, and `Crs::parse` refuses one that names a grid.
+        "crs": loaded.crs.map(Crs::definition_or_code),
+        "transformation": loaded.transformation,
+        "target": target,
+    });
+    if let Some((offset, end)) = page_bounds {
+        out["offset"] = json!(offset);
+        out["total_points"] = json!(total_points);
+        out["truncated"] = json!(offset > 0 || end < total_points);
+        if end < total_points {
+            out["next_offset"] = json!(end);
+        }
     }
     Ok(out)
 }
@@ -1740,6 +1747,19 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     let format = ps(p, "format").ok_or("format is required: points, iiif or csv")?;
     let format = gcp_file::Format::parse(format).ok_or_else(|| format!("unknown format '{format}': give points, iiif or csv"))?;
     // The system as a typed definition is read with the note it keeps (a shift it can't apply, a datum with no conversion).
+    // JSON can escape one input byte as six output bytes. Keeping a page at 6,000 bytes leaves room for the
+    // result envelope under MCP's 40,000-byte default even for text made entirely of escaped control characters.
+    const MAX_PAGE_BYTES: usize = 6_000;
+    let page = if paging_requested(p) {
+        let offset = page_number(p, "offset", 0, usize::MAX, "a whole number (zero-based UTF-8 byte offset)")?;
+        let limit = page_number(p, "limit", MAX_PAGE_BYTES, MAX_PAGE_BYTES, "a whole number from 1 to 6000")?;
+        if limit == 0 {
+            return Err("limit must be a whole number from 1 to 6000".into());
+        }
+        Some((offset, limit))
+    } else {
+        None
+    };
     let (crs, crs_note) = crs_param_read(p, "crs")?;
     let crs = crs.ok_or("crs is required: the system of x and y")?;
     if let Some(note) = crs_note {
@@ -1826,19 +1846,12 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     }
     // The points the file holds: IIIF leaves out those switched off.
     let written = if format == gcp_file::Format::Iiif { points.iter().filter(|g| g.on).count() } else { points.len() };
-    if !paging_requested(p) {
+    let Some((offset, limit)) = page else {
         return Ok(json!({"text": text, "format": format.id(), "count": written}));
-    }
-    // JSON can escape one input byte as six output bytes. Keeping a page at 6,000 bytes leaves room for the
-    // result envelope under MCP's 40,000-byte default even for text made entirely of escaped control characters.
-    const MAX_PAGE_BYTES: usize = 6_000;
-    let offset = page_number(p, "offset", 0, usize::MAX, "a whole number (zero-based UTF-8 byte offset)")?.min(text.len());
+    };
+    let offset = offset.min(text.len());
     if !text.is_char_boundary(offset) {
         return Err(format!("offset {offset}: must be a UTF-8 character boundary (continue at next_offset)"));
-    }
-    let limit = page_number(p, "limit", MAX_PAGE_BYTES, MAX_PAGE_BYTES, "a whole number from 1 to 6000")?;
-    if limit == 0 {
-        return Err("limit must be a whole number from 1 to 6000".into());
     }
     let wanted_end = offset.saturating_add(limit).min(text.len());
     let mut end = wanted_end;

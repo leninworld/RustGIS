@@ -13627,6 +13627,34 @@ fn large_control_point_files_can_be_paged_without_changing_full_answers() {
         offset = next;
     }
     assert_eq!(rebuilt_points, *full_read["points"].as_array().unwrap());
+
+    // Multi-byte UTF-8 boundary handling and invalid paging bounds.
+    let utf8_id = "https://example.org/café/canvas";
+    let iiif_full = s
+        .run(
+            "raster.gcpWrite",
+            &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "iiif", "target": {"id": utf8_id, "width": 100, "height": 100}}),
+        )
+        .unwrap();
+    let iiif_text = iiif_full["text"].as_str().unwrap();
+    let accent = iiif_text.find('é').unwrap();
+    let err = s
+        .run(
+            "raster.gcpWrite",
+            &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "iiif", "target": {"id": utf8_id, "width": 100, "height": 100}, "offset": accent + 1, "limit": 10}),
+        )
+        .unwrap_err();
+    assert!(err.contains("UTF-8 character boundary"), "{err}");
+    let single = s
+        .run(
+            "raster.gcpWrite",
+            &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "iiif", "target": {"id": utf8_id, "width": 100, "height": 100}, "offset": accent, "limit": 1}),
+        )
+        .unwrap();
+    assert_eq!(single["text"], "é");
+    assert_eq!(single["next_offset"], accent + 'é'.len_utf8());
+    assert!(s.run("raster.gcpRead", &json!({"text": full_text, "format": "csv", "limit": 0})).is_err());
+    assert!(s.run("raster.gcpWrite", &json!({"points": &points[..2], "crs": "EPSG:4326", "format": "csv", "limit": 6001})).is_err());
 }
 
 /// #5207: the residuals of a `.points` file come from a fit made here, on the window's thread: a spline over what its
