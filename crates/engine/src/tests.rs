@@ -14098,7 +14098,8 @@ fn removing_a_tile_layers_mask_layer_takes_its_mask_off_and_says_so() {
 
 /// Removing the polygon layer a feature or raster layer is masked by takes the mask off and says
 /// so once; undo brings the layer and mask back. A same-named polygon left behind keeps another
-/// layer's mask, but cannot keep a mask when the renderer's first same-named polygon is itself.
+/// layer's mask, but cannot keep a mask when the renderer's first same-named polygon becomes the
+/// masked layer itself. Removing an unrelated duplicate never clears an already self-resolving mask.
 #[test]
 fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
     let mut s = world();
@@ -14122,6 +14123,7 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
     s.run("layer.paste", &Value::Null).unwrap();
     let copy = s.map().layer_by_name("Lakes copy").unwrap().id;
     s.run("layer.mask", &json!({"layer": copy, "mask": "Lakes"})).unwrap();
+    s.run("layer.move", &json!({"layer": first, "to": 0})).unwrap();
     s.run("layer.rename", &json!({"layer": copy, "name": "Lakes"})).unwrap();
     let mark = s.notice_mark();
     s.run("layer.remove", &json!({"layer": first})).unwrap();
@@ -14135,6 +14137,8 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
         .collect();
     assert_eq!(notices, ["1 feature or raster layer(s) lost their mask when layer 'Lakes' was removed: 'Lakes'; they draw whole"]);
 
+    // When `removed` is first, removing it makes `target` resolve to itself even though `remaining`
+    // survives below it, so `target` loses its mask.
     let mut ordered = world();
     let target = ordered.map().layer_by_name("Lakes").unwrap().id;
     ordered.run("layer.copy", &json!({"layer": target})).unwrap();
@@ -14150,10 +14154,11 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
     ordered.run("layer.rename", &json!({"layer": remaining, "name": "Lakes"})).unwrap();
     ordered.run("layer.mask", &json!({"layer": target, "mask": "Lakes"})).unwrap();
     ordered.run("layer.move", &json!({"layer": target, "to": 0})).unwrap();
+    ordered.run("layer.move", &json!({"layer": removed, "to": 0})).unwrap();
     ordered.run("layer.rename", &json!({"layer": target, "name": "Lakes"})).unwrap();
     assert_eq!(
         ordered.map().layers.iter().filter(|layer| layer.name == "Lakes").map(|layer| layer.id).collect::<Vec<_>>(),
-        [target, remaining, removed]
+        [removed, target, remaining]
     );
     let mark = ordered.notice_mark();
     ordered.run("layer.remove", &json!({"layer": removed})).unwrap();
@@ -14165,6 +14170,39 @@ fn removing_a_layers_polygon_mask_takes_its_mask_off_and_says_so() {
         .map(|notice| notice.text.clone())
         .collect();
     assert_eq!(notices, ["1 feature or raster layer(s) lost their mask when layer 'Lakes' was removed: 'Lakes'; they draw whole"]);
+
+    // When `target` already resolves to itself ahead of `remaining` and `removed`, removing
+    // `removed` does not change `target`'s mask and emits no DroppedMask notice.
+    let mut self_first = world();
+    let target = self_first.map().layer_by_name("Lakes").unwrap().id;
+    self_first.run("layer.copy", &json!({"layer": target})).unwrap();
+    self_first.run("layer.paste", &Value::Null).unwrap();
+    let removed = self_first.map().layer_by_name("Lakes copy").unwrap().id;
+    self_first.run("layer.rename", &json!({"layer": removed, "name": "Mask one"})).unwrap();
+    self_first.run("layer.copy", &json!({"layer": target})).unwrap();
+    self_first.run("layer.paste", &Value::Null).unwrap();
+    let remaining = self_first.map().layer_by_name("Lakes copy").unwrap().id;
+    self_first.run("layer.rename", &json!({"layer": remaining, "name": "Mask two"})).unwrap();
+    self_first.run("layer.rename", &json!({"layer": target, "name": "Target"})).unwrap();
+    self_first.run("layer.rename", &json!({"layer": removed, "name": "Lakes"})).unwrap();
+    self_first.run("layer.rename", &json!({"layer": remaining, "name": "Lakes"})).unwrap();
+    self_first.run("layer.mask", &json!({"layer": target, "mask": "Lakes"})).unwrap();
+    self_first.run("layer.move", &json!({"layer": target, "to": 0})).unwrap();
+    self_first.run("layer.rename", &json!({"layer": target, "name": "Lakes"})).unwrap();
+    assert_eq!(
+        self_first.map().layers.iter().filter(|layer| layer.name == "Lakes").map(|layer| layer.id).collect::<Vec<_>>(),
+        [target, remaining, removed]
+    );
+    let mark = self_first.notice_mark();
+    self_first.run("layer.remove", &json!({"layer": removed})).unwrap();
+    assert_eq!(self_first.map().layer(target).unwrap().mask.as_deref(), Some("Lakes"));
+    let notices: Vec<_> = self_first
+        .notices_since(mark)
+        .iter()
+        .filter(|notice| notice.loss() == Some(rustgis_data::loss::LossCode::DroppedMask))
+        .map(|notice| notice.text.clone())
+        .collect();
+    assert_eq!(notices, Vec::<String>::new());
 }
 
 /// Removing a group containing several polygon mask layers clears every surviving layer's mask
@@ -14193,8 +14231,41 @@ fn removing_a_group_of_polygon_masks_takes_their_masks_off_once() {
     );
     s.run("edit.undo", &Value::Null).unwrap();
     assert!(s.map().groups.iter().any(|group| group.name == "Masks"));
+    assert!(s.map().layer_by_name("Lakes").is_some());
+    assert!(s.map().layer_by_name("Countries").is_some());
     assert_eq!(s.map().layer_by_name("Cities").unwrap().mask.as_deref(), Some("Lakes"));
     assert_eq!(s.map().layer_by_name("Rivers").unwrap().mask.as_deref(), Some("Countries"));
+}
+
+/// Removing a polygon layer that masks both a feature layer and a tile layer clears both masks
+/// and publishes a single `DroppedMask` notice; undo brings the layer and both masks back.
+#[test]
+fn removing_a_mask_for_feature_and_tile_layers_emits_one_dropped_mask_notice() {
+    let mut s = world();
+    let drought = json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true});
+    s.run("map.addTiles", &drought).unwrap();
+    s.run("layer.mask", &json!({"layer": "Cities", "mask": "Countries"})).unwrap();
+    s.run("map.setTiles", &json!({"name": "Drought", "mask": "Countries"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer": "Countries"})).unwrap();
+    let notices: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|notice| notice.loss() == Some(rustgis_data::loss::LossCode::DroppedMask))
+        .map(|notice| notice.text.clone())
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "1 feature or raster layer(s) lost their mask when layer 'Countries' was removed: 'Cities'; they draw whole; 1 tile layer(s) were masked by the removed layer 'Countries': their mask is taken off, so they draw whole"
+        ]
+    );
+    assert_eq!(s.map().layer_by_name("Cities").unwrap().mask, None);
+    assert_eq!(s.map().tiles[0].mask, None);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layer_by_name("Countries").is_some());
+    assert_eq!(s.map().layer_by_name("Cities").unwrap().mask.as_deref(), Some("Countries"));
+    assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"));
 }
 
 /// A tile layer is added already masked (#2530): map.addTiles and service.add take map.setTiles's
