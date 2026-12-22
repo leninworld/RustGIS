@@ -695,8 +695,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     // waits (the command line, Python), landing as the map draws on the desktop.
     s.wait_in_place_raster_reads();
     say_opened_raster_losses(s);
-    say_opened_source_notes(s);
     repair_and_report_opened_views(s, report_views);
+    say_opened_source_notes(s);
     Ok(())
 }
 

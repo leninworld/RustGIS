@@ -245,10 +245,6 @@ pub struct SourceLayer {
     /// with the count of the read that first gave it, not again on each redraw.
     #[serde(skip)]
     read_note_kinds: Vec<String>,
-    /// A saved source's opening notes still need to be queued when its synchronous or asynchronous
-    /// open lands.
-    #[serde(skip)]
-    saved_opening_notes: bool,
     #[serde(skip)]
     window: Option<Window>,
     /// How positions in the current window relate to positions in the layer.
@@ -1566,7 +1562,6 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
-            saved_opening_notes: _,
             window: _,
             render_lod: _,
             render_view: _,
@@ -2009,6 +2004,9 @@ impl SourceLayer {
                 ));
             } else {
                 new.open_for_fields(fields).map_err(|e| named(&e))?;
+                // `relinked_for_fields` folds `new.info().notes` into `conversion_info` below so
+                // its callers (`repair::install` and `restored_conversion`) report them once.
+                new.forget_read_notes();
             }
         }
         // Opening a header alone doesn't establish that its payload is readable. Probe the
@@ -2365,29 +2363,12 @@ impl SourceLayer {
 
     /// Opens a linked layer with its saved field order where the file supports name-based reads.
     pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        let opened = self.open_fields(fields, false);
-        self.finish_saved_open(opened)
+        self.open_fields(fields, false)
     }
 
     /// Reopens an assigned point cloud off the frame while restoring its project.
     pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.saved_opening_notes = true;
-        let opened = self.open_fields(fields, true);
-        self.finish_saved_open(opened)
-    }
-
-    fn finish_saved_open(&mut self, opened: Result<(), String>) -> Result<(), String> {
-        if let Err(error) = opened {
-            self.saved_opening_notes = false;
-            return Err(error);
-        }
-        if self.saved_opening_notes
-            && let Some(notes) = self.info().map(|info| info.notes.clone())
-        {
-            self.saw_read_notes(&notes);
-            self.saved_opening_notes = false;
-        }
-        Ok(())
+        self.open_fields(fields, true)
     }
 
     /// The DuckDB database file whose table this layer shows converted, when it shows a table of a
@@ -2717,8 +2698,10 @@ impl SourceLayer {
         });
         match src {
             Ok(s) => {
+                let handle: Arc<dyn FeatureSource> = Arc::from(s);
+                let notes = handle.info().notes.clone();
                 self.conversion_info = None;
-                self.handle = Some(Arc::from(s));
+                self.handle = Some(handle);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.conversion_fallback = saved_conversion_note;
@@ -2726,6 +2709,7 @@ impl SourceLayer {
                 self.window = None;
                 self.clear_error();
                 self.login = false;
+                self.saw_read_notes(&notes);
                 Ok(())
             }
             Err(e) => {
@@ -3003,9 +2987,11 @@ impl SourceLayer {
         });
         match r {
             Ok(s) => {
+                let notes = s.info().notes.clone();
                 self.handle = Some(s);
                 self.window = None;
                 self.clear_error();
+                self.saw_read_notes(&notes);
                 Ok(())
             }
             Err(e) => {
@@ -3319,7 +3305,6 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
-            saved_opening_notes: _,
             window: _,
             row_order: _,
             row_order_refused: _,
@@ -4006,7 +3991,6 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
-            saved_opening_notes: _,
             gdal,
             duckdb,
             postgis,
@@ -4489,9 +4473,34 @@ mod tests {
 
         source.open_saved(&[]).unwrap();
         assert!(source.take_read_notes().is_empty());
-        *opening.lock().unwrap() = Some(Ok(handle));
+        *opening.lock().unwrap() = Some(Ok(handle.clone()));
         source.open_for_fields(&[]).unwrap();
         assert_eq!(source.take_read_notes(), ["opening note"]);
+        assert!(source.take_read_notes().is_empty());
+
+        // An off-frame open landed through `open_for_fields` alone (such as S3 `reopen` or a
+        // deferred database open consumed by `sync_source`) also queues its opening notes once.
+        let deferred = super::OpeningState::new();
+        *deferred.lock().unwrap() = Some(Ok(handle));
+        let mut lazy =
+            super::SourceLayer { path: Some("https://example.test/lazy.fgb".into()), opening: Some(deferred), ..Default::default() };
+        lazy.open_for_fields(&[]).unwrap();
+        assert_eq!(lazy.take_read_notes(), ["opening note"]);
+        assert!(lazy.take_read_notes().is_empty());
+    }
+
+    /// A reconversion reports its notes through `take_conversion_notes` only, never repeating them
+    /// in `read_notes`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_reconversion_keeps_its_notes_on_the_conversion_channel_only() {
+        let note = "GDAL: 2 features of another geometry type were left out";
+        let (mut live, open) = reconversion_of(note);
+        open.run();
+        live.open_saved(&[]).unwrap();
+        assert!(live.take_read_notes().is_empty());
+        assert_eq!(live.take_conversion_notes(), vec![note]);
+        assert!(live.take_conversion_notes().is_empty());
     }
 
     /// A failure back after a recovery that read no window, as a whole-source draw's, isn't the

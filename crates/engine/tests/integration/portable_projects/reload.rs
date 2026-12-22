@@ -1598,6 +1598,10 @@ fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() 
     let clean_id = s.map_mut().add_streamed("Clean", clean_source);
     let project = f.file("survey.rgis");
     s.run("project.saveAs", &json!({"path": project})).unwrap();
+    let map_file = f.file("survey.rgismap");
+    s.run("map.save", &json!({"path": map_file})).unwrap();
+    let layer_file = f.file("survey.rgislyr");
+    s.run("layer.save", &json!({"layer": id, "path": layer_file})).unwrap();
     drop(s);
 
     let mut reopened = session();
@@ -1614,6 +1618,29 @@ fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() 
     assert!(!notices.iter().any(|notice| notice.text.contains("Clean:")), "{notices:?}");
     assert_eq!(first_point(&loaded(&reopened, id)), Coord::new(8.0, 48.0));
     assert_eq!(first_point(&loaded(&reopened, clean_id)), Coord::new(9.0, 49.0));
+
+    // Reloading the linked source still reports its opening note once, not on both channels.
+    let reload_mark = reopened.notice_mark();
+    reopened.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    let reload_notices = reopened.notices_since(reload_mark);
+    assert_eq!(
+        reload_notices.iter().filter(|notice| notice.text.contains("Survey: 1 features had unreadable geometry")).count(),
+        1,
+        "reload: {reload_notices:?}"
+    );
+
+    for (cmd, file) in [("layer.addLayerFile", &layer_file), ("map.import", &map_file)] {
+        let mut imported = session();
+        let mark = imported.notice_mark();
+        imported.run(cmd, &json!({"path": file})).unwrap();
+        let notices = imported.notices_since(mark);
+        assert_eq!(
+            notices.iter().filter(|notice| notice.text.contains("Survey: 1 features had unreadable geometry")).count(),
+            1,
+            "{cmd}: {notices:?}"
+        );
+        assert!(!notices.iter().any(|notice| notice.text.contains("Clean:")), "{cmd}: {notices:?}");
+    }
 }
 
 #[test]
