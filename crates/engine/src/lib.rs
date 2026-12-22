@@ -4494,8 +4494,24 @@ impl Session {
         for warning in Self::wait_in_place_point_clouds(&mut self.project, self.in_place_wait)? {
             self.warn(warning);
         }
+        self.wait_in_place_source_opens();
         self.wait_in_place_raster_reads();
         Ok(())
+    }
+
+    /// Waits for pending local vector opens (such as FlatGeobuf date scans) where the session
+    /// waits in place, all sharing one deadline so their opening notes land with the command.
+    pub(crate) fn wait_in_place_source_opens(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.in_place_wait {
+            let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+            for l in self.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if let Some(source) = l.source.as_mut().filter(|source| source.local_opening()) {
+                    // The source keeps any failure for `notice_landed_pixels`.
+                    let _ = source.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
+                }
+            }
+        }
     }
 
     /// Waits for the overviews of the rasters read in place that a project, an import or a layer

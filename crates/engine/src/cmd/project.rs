@@ -734,9 +734,12 @@ fn say_opened_raster_losses(s: &mut Session) {
     super::raster::say_losses(s, lost);
 }
 
-/// What opening a saved vector source lost or assumed, said again as the project opens. A source
-/// still opening off the window is said by [`Session::notice_landed_rasters`] when it lands.
+/// What opening a saved vector source lost or assumed, said again as the project opens. Where the
+/// session waits in place (the command line, Python), finishes pending local source opens (such as
+/// FlatGeobuf date scans) first so their opening notes land with the open; a source still opening
+/// off the window is said by [`Session::notice_landed_rasters`] when it lands.
 fn say_opened_source_notes(s: &mut Session) {
+    s.wait_in_place_source_opens();
     let notes: Vec<_> = s
         .project
         .maps

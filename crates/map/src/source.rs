@@ -245,6 +245,15 @@ pub struct SourceLayer {
     /// with the count of the read that first gave it, not again on each redraw.
     #[serde(skip)]
     read_note_kinds: Vec<String>,
+    /// Opening notes from a shared off-frame open, waiting to be reported once across every copy
+    /// of the layer that shares that open ([`SourceLayer::take_read_notes`]).
+    #[serde(skip)]
+    opening_notes: rustgis_data::loss::Notes,
+    /// Set once a copy of the layer has said [`SourceLayer::opening_notes`] for the shared open:
+    /// an Undo snapshot taken before the open landed does not repeat them, while a copy dropped
+    /// without saying them leaves them to the live layer.
+    #[serde(skip)]
+    opening_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[serde(skip)]
     window: Option<Window>,
     /// How positions in the current window relate to positions in the layer.
@@ -990,6 +999,8 @@ type Opening = Arc<OpeningState>;
 struct OpeningState {
     result: Mutex<Option<Result<Arc<dyn FeatureSource>, OpenFailure>>>,
     still: Option<rustgis_data::source::remote::Still>,
+    /// Set once any copy sharing this off-frame open has said its opening notes.
+    notes_said: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     progress: Option<Arc<OpeningProgress>>,
     /// Whether the open that landed was refused for its login, as [`SourceLayer::login`] says.
@@ -1024,6 +1035,7 @@ impl OpeningState {
         Arc::new(Self {
             result: Mutex::new(None),
             still: rustgis_data::source::remote::current_still(),
+            notes_said: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             progress: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1562,6 +1574,8 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
+            opening_notes: _,
+            opening_notes_said: _,
             window: _,
             render_lod: _,
             render_view: _,
@@ -1732,6 +1746,13 @@ impl SourceLayer {
     /// What view reads said they lost or assumed ([`Batch::notes`]) and haven't said yet, each
     /// kind once for the opening ([`SourceLayer::saw_read_notes`]).
     pub fn take_read_notes(&mut self) -> rustgis_data::loss::Notes {
+        let opening = std::mem::take(&mut self.opening_notes);
+        let said = self.opening_notes_said.take();
+        if !opening.is_empty() && !said.is_some_and(|said| said.swap(true, Ordering::Relaxed)) {
+            let later = std::mem::take(&mut self.read_notes);
+            self.saw_read_notes(&opening);
+            self.read_notes.extend(later);
+        }
         std::mem::take(&mut self.read_notes)
     }
 
@@ -1742,12 +1763,16 @@ impl SourceLayer {
     pub fn forget_read_notes(&mut self) {
         self.read_notes.clear();
         self.read_note_kinds.clear();
+        self.opening_notes.clear();
+        self.opening_notes_said = None;
     }
 
     /// For an undo snapshot: drops the notes not yet said, which the live layer says, and keeps
     /// the kinds, so a snapshot of another opening restored later doesn't say them again.
     pub fn hold_read_notes(&mut self) {
         self.read_notes.clear();
+        self.opening_notes.clear();
+        self.opening_notes_said = None;
     }
 
     /// After undo, redo or a rollback restores this layer: the same opening as `live` (the layer
@@ -1757,6 +1782,8 @@ impl SourceLayer {
         if self.same_opening(live) {
             self.read_notes.clone_from(&live.read_notes);
             self.read_note_kinds.clone_from(&live.read_note_kinds);
+            self.opening_notes.clone_from(&live.opening_notes);
+            self.opening_notes_said.clone_from(&live.opening_notes_said);
         }
     }
 
@@ -2341,6 +2368,8 @@ impl SourceLayer {
                 self.conversion_info = new.conversion_info;
                 self.conversion_notes_unsaid = self.conversion_info.as_ref().map(|info| info.notes.clone()).unwrap_or_default();
                 self.conversion_notes_said = None;
+                self.opening_notes.clear();
+                self.opening_notes_said = None;
                 self.opening = None;
                 self.reset();
                 self.clear_error();
@@ -2571,7 +2600,7 @@ impl SourceLayer {
                         r
                     }
                     (Err(_), Some((Err(e), _))) => self.restored_conversion(Err(e)),
-                    (result, _) => self.opened(result.map_err(|e| e.message())),
+                    (result, _) => self.opened_with(result.map_err(|e| e.message()), Some(slot.notes_said.clone())),
                 };
                 self.login = r.is_err() && slot.login.load(Ordering::Relaxed);
                 return r;
@@ -2709,6 +2738,8 @@ impl SourceLayer {
                 self.window = None;
                 self.clear_error();
                 self.login = false;
+                self.opening_notes.clear();
+                self.opening_notes_said = None;
                 self.saw_read_notes(&notes);
                 Ok(())
             }
@@ -2777,6 +2808,7 @@ impl SourceLayer {
         let slot = Arc::new_cyclic(|owner| OpeningState {
             result: Mutex::new(None),
             still: rustgis_data::source::remote::current_still(),
+            notes_said: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             progress: Some(Arc::new(OpeningProgress {
                 owner: owner.clone(),
                 cancelled: Default::default(),
@@ -2905,7 +2937,7 @@ impl SourceLayer {
                 None => Ok(()),
                 Some(r) => {
                     self.opening = None;
-                    self.opened(r.map_err(|e| e.message()))
+                    self.opened_with(r.map_err(|e| e.message()), Some(slot.notes_said.clone()))
                 }
             };
         }
@@ -2980,6 +3012,14 @@ impl SourceLayer {
     }
 
     fn opened(&mut self, r: Result<Arc<dyn FeatureSource>, String>) -> Result<(), String> {
+        self.opened_with(r, None)
+    }
+
+    fn opened_with(
+        &mut self,
+        r: Result<Arc<dyn FeatureSource>, String>,
+        notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(), String> {
         // A file by its web address downloaded whole (`open_whole`) may have changed since.
         let r = r.and_then(|s| match unservable(s.as_ref()) {
             Some(e) => Err(e.to_string()),
@@ -2991,13 +3031,22 @@ impl SourceLayer {
                 self.handle = Some(s);
                 self.window = None;
                 self.clear_error();
-                self.saw_read_notes(&notes);
+                if let Some(said) = notes_said {
+                    self.opening_notes = notes;
+                    self.opening_notes_said = Some(said);
+                } else {
+                    self.opening_notes.clear();
+                    self.opening_notes_said = None;
+                    self.saw_read_notes(&notes);
+                }
                 Ok(())
             }
             Err(e) => {
                 // A saved conversion that failed to open (or was cancelled) isn't shown: its note
                 // goes with it.
                 self.conversion_fallback = None;
+                self.opening_notes.clear();
+                self.opening_notes_said = None;
                 self.error = Some(e.clone());
                 Err(e)
             }
@@ -3121,6 +3170,13 @@ impl SourceLayer {
     /// kept until it has ([`SourceLayer::take_conversion_fallback`]).
     pub fn saved_conversion_opening(&self) -> bool {
         self.conversion_fallback.is_some() && self.opening.is_some()
+    }
+
+    /// Whether a local source open (such as a FlatGeobuf date scan or an assigned point cloud) is
+    /// still pending off the frame, waiting to finish when the session waits in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_opening(&self) -> bool {
+        !self.is_open() && self.opening.as_ref().is_some_and(|slot| slot.progress.is_some())
     }
 
     /// Takes the original-read failure once, only when a saved conversion opened instead: kept
@@ -3305,6 +3361,8 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
+            opening_notes: _,
+            opening_notes_said: _,
             window: _,
             row_order: _,
             row_order_refused: _,
@@ -3407,6 +3465,8 @@ impl SourceLayer {
             self.conversion_fallback = copy.conversion_fallback.take();
             self.conversion_notes_unsaid = std::mem::take(&mut copy.conversion_notes_unsaid);
             self.conversion_notes_said = copy.conversion_notes_said.take();
+            self.opening_notes = std::mem::take(&mut copy.opening_notes);
+            self.opening_notes_said = copy.opening_notes_said.take();
             (self.login, self.schema_refused) = (copy.login, copy.schema_refused);
         }
     }
@@ -3991,6 +4051,8 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
+            opening_notes: _,
+            opening_notes_said: _,
             gdal,
             duckdb,
             postgis,
@@ -4487,6 +4549,53 @@ mod tests {
         lazy.open_for_fields(&[]).unwrap();
         assert_eq!(lazy.take_read_notes(), ["opening note"]);
         assert!(lazy.take_read_notes().is_empty());
+    }
+
+    /// A shared off-frame open says its opening notes once: a temporary copy dropped without
+    /// draining notes leaves them to the live layer, and an Undo snapshot taken before the open
+    /// landed does not repeat them once the live layer has said them.
+    #[test]
+    fn an_off_frame_open_says_its_opening_notes_once_across_undo_and_copies() {
+        use std::sync::{Arc, atomic::AtomicU8};
+
+        let handle = Arc::new(ReadFailure {
+            info: rustgis_data::source::SourceInfo {
+                name: "Noted fixture".into(),
+                format: "test",
+                geometry_type: rustgis_data::GeometryType::Point,
+                fields: Vec::new(),
+                extent: rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0),
+                count: None,
+                crs: "EPSG:4326".into(),
+                indexed: false,
+                notes: ["opening note"].into_iter().collect(),
+                zm_dropped: false,
+            },
+            outcome: Arc::new(AtomicU8::new(3)),
+        }) as Arc<dyn rustgis_data::source::FeatureSource>;
+        let opening = super::OpeningState::new();
+        let mut live = super::SourceLayer {
+            path: Some("https://example.test/noted.fgb".into()),
+            opening: Some(opening.clone()),
+            ..Default::default()
+        };
+        let mut snapshot = live.clone();
+        let mut temp_copy = live.clone();
+        *opening.lock().unwrap() = Some(Ok(handle));
+
+        // Temporary copy lands first and is dropped without saying notes.
+        temp_copy.open_for_fields(&[]).unwrap();
+        drop(temp_copy);
+
+        // Live layer lands and says the opening note once.
+        live.open_for_fields(&[]).unwrap();
+        assert_eq!(live.take_read_notes(), ["opening note"]);
+        assert!(live.take_read_notes().is_empty());
+
+        // Restored Undo snapshot lands the same shared slot without repeating the note.
+        snapshot.keep_read_notes(&live);
+        snapshot.open_for_fields(&[]).unwrap();
+        assert!(snapshot.take_read_notes().is_empty());
     }
 
     /// A reconversion reports its notes through `take_conversion_notes` only, never repeating them
