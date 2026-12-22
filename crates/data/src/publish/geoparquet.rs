@@ -35,9 +35,9 @@ use std::path::Path;
 /// kept only where the file had one. Its rows are the layer's, in the layer's order, never sorted
 /// in space as an export sorts them. A bloom filter is built again for each column that had one,
 /// and page indexes for every column. The row groups' sort order isn't written again, as edits may
-/// have changed it, and is said (`dropped.sort-order`). Key-value metadata a column chunk keeps of
-/// its own is skipped by the `parquet` crate as it reads a file, so RustGIS neither sees nor
-/// writes it.
+/// have changed it, and is said (`dropped.sort-order`). A file with key-value metadata on a column
+/// chunk is refused: `parquet` 60.2 skips field 8 of the footer's `ColumnMetaData`, so RustGIS
+/// inspects that compact-Thrift field directly rather than silently leaving the metadata out.
 ///
 /// It holds the file's read (as large as the layer) until it is compared, then the file written
 /// (its size) and that file read back (as large as the layer), which becomes the layer's rows: at
@@ -58,6 +58,12 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         if changed.is_empty() { Ok(()) } else { Err(refused(path, format!("{} changed since the layer was read", changed.join(", ")))) }
     };
     unchanged()?;
+    if column_chunks_have_metadata(path)? {
+        return Err(refused(
+            path,
+            "a column chunk has key-value metadata, which this version of RustGIS can't keep; export a copy instead",
+        ));
+    }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let src = ParquetSource::open_path(path, &name)?;
     let form = src.form().map_err(|why| refused(path, why))?;
@@ -170,6 +176,363 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         ));
     }
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes })
+}
+
+/// The most footer metadata held to inspect column chunks, matching the bound on a footer read by
+/// address in [`crate::source::parquet`]. Publish refuses a larger footer rather than risking an
+/// unbounded second copy beside the one `parquet` reads.
+const MAX_FOOTER_METADATA: u64 = 64 << 20;
+
+/// Whether any column chunk in the Parquet file at `path` has a non-empty
+/// `ColumnMetaData.key_value_metadata` (field 8). `parquet` 60.2 deliberately skips that field on
+/// read and cannot write it, so Publish to Source uses this small compact-Thrift inspection before
+/// it rewrites a file. The footer was already accepted as Parquet by the ordinary reader; this
+/// parser nevertheless treats every length, nesting level and byte as hostile.
+fn column_chunks_have_metadata(path: &Path) -> Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 8 {
+        return Err(DataError::Format("GeoParquet: not a Parquet file".into()));
+    }
+    file.seek(SeekFrom::End(-8))?;
+    let mut tail = [0u8; 8];
+    file.read_exact(&mut tail)?;
+    if tail.get(4..) != Some(b"PAR1".as_slice()) {
+        return Err(DataError::Format("GeoParquet: not a Parquet file".into()));
+    }
+    let footer_len = tail.get(..4).and_then(|v| v.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
+    let footer_len = u64::from(footer_len);
+    if footer_len > MAX_FOOTER_METADATA || footer_len.saturating_add(8) > len {
+        return Err(refused(path, format!("its footer is {footer_len} bytes, too long to inspect safely for column-chunk metadata")));
+    }
+    let size = usize::try_from(footer_len).map_err(|_| refused(path, "its footer is too long to inspect on this computer"))?;
+    let mut footer = Vec::new();
+    footer.try_reserve_exact(size).map_err(|e| DataError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)))?;
+    footer.resize(size, 0);
+    let back = i64::try_from(footer_len.saturating_add(8)).map_err(|_| refused(path, "its footer is too long to inspect"))?;
+    file.seek(SeekFrom::End(-back))?;
+    file.read_exact(&mut footer)?;
+    Compact::new(&footer)
+        .file_has_column_metadata()
+        .map_err(|why| DataError::Format(format!("GeoParquet: couldn't inspect its footer for column-chunk metadata ({why})")))
+}
+
+/// The compact-Thrift types used in a Parquet footer.
+const T_STOP: u8 = 0;
+const T_BOOL_TRUE: u8 = 1;
+const T_BOOL_FALSE: u8 = 2;
+const T_BYTE: u8 = 3;
+const T_I16: u8 = 4;
+const T_I32: u8 = 5;
+const T_I64: u8 = 6;
+const T_DOUBLE: u8 = 7;
+const T_BINARY: u8 = 8;
+const T_LIST: u8 = 9;
+const T_SET: u8 = 10;
+const T_MAP: u8 = 11;
+const T_STRUCT: u8 = 12;
+
+/// A bounded compact-Thrift cursor. It decodes only enough structure to reach field 8 of every
+/// column's metadata; everything else is skipped by type.
+struct Compact<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Compact<'a> {
+    const MAX_DEPTH: usize = 64;
+
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn byte(&mut self) -> std::result::Result<u8, &'static str> {
+        let byte = self.bytes.get(self.at).copied().ok_or("the footer ends inside a value")?;
+        self.at = self.at.saturating_add(1);
+        Ok(byte)
+    }
+
+    fn varint(&mut self) -> std::result::Result<u64, &'static str> {
+        let mut value = 0u64;
+        for shift in (0..70).step_by(7) {
+            let byte = self.byte()?;
+            let part = u64::from(byte & 0x7f);
+            if shift == 63 && part > 1 {
+                return Err("a footer integer is too large");
+            }
+            value |= part << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err("a footer integer is too long")
+    }
+
+    fn count(&mut self) -> std::result::Result<usize, &'static str> {
+        let n = self.varint()?;
+        let n = usize::try_from(n).map_err(|_| "a footer collection is too large")?;
+        if n > self.bytes.len() {
+            return Err("a footer collection is too large");
+        }
+        Ok(n)
+    }
+
+    fn field(&mut self, last: i16) -> std::result::Result<Option<(i16, u8)>, &'static str> {
+        let header = self.byte()?;
+        let ty = header & 0x0f;
+        if ty == T_STOP {
+            return Ok(None);
+        }
+        let delta = i16::from(header >> 4);
+        let id = if delta == 0 {
+            let encoded = self.varint()?;
+            let signed = i64::try_from(encoded >> 1).map_err(|_| "a footer field id is too large")?;
+            let signed = if encoded & 1 == 0 { signed } else { -signed - 1 };
+            i16::try_from(signed).map_err(|_| "a footer field id is too large")?
+        } else {
+            last.checked_add(delta).ok_or("a footer field id is too large")?
+        };
+        Ok(Some((id, ty)))
+    }
+
+    fn list(&mut self) -> std::result::Result<(u8, usize), &'static str> {
+        let header = self.byte()?;
+        let short = usize::from(header >> 4);
+        let count = if short == 15 { self.count()? } else { short };
+        self.collection_budget(count, 1)?;
+        Ok((header & 0x0f, count))
+    }
+
+    /// Every collection value consumes at least one byte (and every map entry two). Besides
+    /// bounding the count, this makes each loop iteration spend footer bytes, so nested hostile
+    /// collections cannot make the decoder work without advancing its cursor.
+    fn collection_budget(&self, count: usize, bytes_each: usize) -> std::result::Result<(), &'static str> {
+        let needed = count.checked_mul(bytes_each).ok_or("a footer collection is too large")?;
+        if needed > self.bytes.len().saturating_sub(self.at) {
+            return Err("a footer collection is too large");
+        }
+        Ok(())
+    }
+
+    fn skip_bytes(&mut self, len: usize) -> std::result::Result<(), &'static str> {
+        self.at = self.at.checked_add(len).filter(|end| *end <= self.bytes.len()).ok_or("the footer ends inside a value")?;
+        Ok(())
+    }
+
+    fn skip(&mut self, ty: u8, depth: usize) -> std::result::Result<(), &'static str> {
+        if depth > Self::MAX_DEPTH {
+            return Err("the footer is nested too deeply");
+        }
+        match ty {
+            T_BOOL_TRUE | T_BOOL_FALSE => Ok(()),
+            T_BYTE => self.skip_bytes(1),
+            T_I16 | T_I32 | T_I64 => self.varint().map(|_| ()),
+            T_DOUBLE => self.skip_bytes(8),
+            T_BINARY => {
+                let len = self.count()?;
+                self.skip_bytes(len)
+            }
+            T_LIST | T_SET => {
+                let (element, count) = self.list()?;
+                for _ in 0..count {
+                    self.skip_collection_value(element, depth.saturating_add(1))?;
+                }
+                Ok(())
+            }
+            T_MAP => {
+                let count = self.count()?;
+                if count == 0 {
+                    return Ok(());
+                }
+                let types = self.byte()?;
+                self.collection_budget(count, 2)?;
+                for _ in 0..count {
+                    self.skip_collection_value(types >> 4, depth.saturating_add(1))?;
+                    self.skip_collection_value(types & 0x0f, depth.saturating_add(1))?;
+                }
+                Ok(())
+            }
+            T_STRUCT => self.skip_struct(depth.saturating_add(1)),
+            _ => Err("the footer uses an unknown compact-Thrift type"),
+        }
+    }
+
+    /// A boolean struct field stores its value in the field's type nibble, so [`Self::skip`]
+    /// consumes no value byte. Collection booleans instead carry one compact boolean byte each.
+    fn skip_collection_value(&mut self, ty: u8, depth: usize) -> std::result::Result<(), &'static str> {
+        if matches!(ty, T_BOOL_TRUE | T_BOOL_FALSE) {
+            return match self.byte()? {
+                T_BOOL_TRUE | T_BOOL_FALSE => Ok(()),
+                _ => Err("a footer collection has an invalid boolean"),
+            };
+        }
+        self.skip(ty, depth)
+    }
+
+    fn skip_struct(&mut self, depth: usize) -> std::result::Result<(), &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            self.skip(ty, depth)?;
+            last = id;
+        }
+        Ok(())
+    }
+
+    fn file_has_column_metadata(&mut self) -> std::result::Result<bool, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 4 {
+                if ty != T_LIST {
+                    return Err("the row groups aren't a list");
+                }
+                let (element, count) = self.list()?;
+                if element != T_STRUCT {
+                    return Err("a row group isn't a struct");
+                }
+                for _ in 0..count {
+                    if self.row_group_has_column_metadata()? {
+                        return Ok(true);
+                    }
+                }
+            } else {
+                self.skip(ty, 1)?;
+            }
+            last = id;
+        }
+        Ok(false)
+    }
+
+    fn row_group_has_column_metadata(&mut self) -> std::result::Result<bool, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 1 {
+                if ty != T_LIST {
+                    return Err("a row group's columns aren't a list");
+                }
+                let (element, count) = self.list()?;
+                if element != T_STRUCT {
+                    return Err("a column chunk isn't a struct");
+                }
+                for _ in 0..count {
+                    if self.column_chunk_has_metadata()? {
+                        return Ok(true);
+                    }
+                }
+            } else {
+                self.skip(ty, 2)?;
+            }
+            last = id;
+        }
+        Ok(false)
+    }
+
+    fn column_chunk_has_metadata(&mut self) -> std::result::Result<bool, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 3 {
+                if ty != T_STRUCT {
+                    return Err("a column chunk's metadata isn't a struct");
+                }
+                if self.column_metadata_has_entries()? {
+                    return Ok(true);
+                }
+            } else {
+                self.skip(ty, 3)?;
+            }
+            last = id;
+        }
+        Ok(false)
+    }
+
+    fn column_metadata_has_entries(&mut self) -> std::result::Result<bool, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 8 {
+                if ty != T_LIST {
+                    return Err("a column chunk's key-value metadata isn't a list");
+                }
+                let (element, count) = self.list()?;
+                if element != T_STRUCT {
+                    return Err("a column chunk's key-value metadata entry isn't a struct");
+                }
+                if count > 0 {
+                    return Ok(true);
+                }
+            } else {
+                self.skip(ty, 4)?;
+            }
+            last = id;
+        }
+        Ok(false)
+    }
+
+    /// The byte before field 9 in the first column's metadata, for inserting field 8 in a test
+    /// fixture. This deliberately locates the field structurally instead of searching for a byte
+    /// pattern that may also occur in column data or another footer value.
+    #[cfg(test)]
+    fn first_column_metadata_insert(&mut self) -> std::result::Result<usize, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 4 && ty == T_LIST {
+                let (element, count) = self.list()?;
+                if element != T_STRUCT || count == 0 {
+                    return Err("the fixture has no row group");
+                }
+                return self.first_column_in_row_group();
+            }
+            self.skip(ty, 1)?;
+            last = id;
+        }
+        Err("the fixture has no row groups")
+    }
+
+    #[cfg(test)]
+    fn first_column_in_row_group(&mut self) -> std::result::Result<usize, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 1 && ty == T_LIST {
+                let (element, count) = self.list()?;
+                if element != T_STRUCT || count == 0 {
+                    return Err("the fixture has no column chunk");
+                }
+                return self.first_column_chunk_metadata();
+            }
+            self.skip(ty, 2)?;
+            last = id;
+        }
+        Err("the fixture has no columns")
+    }
+
+    #[cfg(test)]
+    fn first_column_chunk_metadata(&mut self) -> std::result::Result<usize, &'static str> {
+        let mut last = 0;
+        while let Some((id, ty)) = self.field(last)? {
+            if id == 3 && ty == T_STRUCT {
+                return self.before_column_metadata_field_nine();
+            }
+            self.skip(ty, 3)?;
+            last = id;
+        }
+        Err("the fixture has no column metadata")
+    }
+
+    #[cfg(test)]
+    fn before_column_metadata_field_nine(&mut self) -> std::result::Result<usize, &'static str> {
+        let mut last = 0;
+        loop {
+            let before = self.at;
+            let Some((id, ty)) = self.field(last)? else {
+                return Err("the fixture's column metadata has no data-page offset");
+            };
+            if id == 9 {
+                return Ok(before);
+            }
+            self.skip(ty, 4)?;
+            last = id;
+        }
+    }
 }
 
 /// The reads of the file a publish holds at once, each decoding a whole row group: the file's
@@ -366,6 +729,75 @@ mod tests {
 
     fn metadata(path: &Path) -> parquet::file::metadata::ParquetMetaData {
         parquet::file::reader::SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap().metadata().clone()
+    }
+
+    /// Booleans in an unknown collection consume their value bytes, leaving the following field
+    /// header aligned so field 8 is still found.
+    #[test]
+    fn column_metadata_after_an_unknown_boolean_list_is_found() {
+        // Field 7: list<bool> [true, false, true]. Field 8: a list containing one struct.
+        let footer = [0x79, 0x31, T_BOOL_TRUE, T_BOOL_FALSE, T_BOOL_TRUE, 0x19, 0x1c, T_STOP];
+        assert!(Compact::new(&footer).column_metadata_has_entries().unwrap());
+    }
+
+    /// A collection count must fit the bytes left even when its element type is boolean.
+    #[test]
+    fn compact_collection_count_is_bounded_by_remaining_bytes() {
+        let mut compact = Compact::new(&[0x41, T_BOOL_TRUE, T_BOOL_FALSE]);
+        assert_eq!(compact.skip(T_LIST, 0), Err("a footer collection is too large"));
+    }
+
+    /// Adds one key-value entry to field 8 of the first column chunk's `ColumnMetaData`. The
+    /// ordinary `parquet` reader still accepts the result but does not expose that field.
+    fn with_column_chunk_metadata(path: &Path) {
+        let mut bytes = std::fs::read(path).unwrap();
+        let end = bytes.len() - 8;
+        let old_len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+        let footer = end - old_len;
+        let within = Compact::new(&bytes[footer..end]).first_column_metadata_insert().unwrap();
+        // Field 8 (delta 1), list, one struct; KeyValue fields 1 and 2 are the strings "key" and
+        // "value", followed by the struct stop byte.
+        let encoded = [0x19, 0x1c, 0x18, 3, b'k', b'e', b'y', 0x18, 5, b'v', b'a', b'l', b'u', b'e', 0];
+        bytes.splice(footer + within..footer + within, encoded);
+        // Field 9 used to be two ids after field 7. It is now one id after the inserted field 8.
+        let field_nine = footer + within + encoded.len();
+        assert_eq!(bytes[field_nine], 0x26);
+        bytes[field_nine] = 0x16;
+        let new_end = bytes.len() - 8;
+        let new_len = u32::try_from(old_len + encoded.len()).unwrap();
+        bytes[new_end..new_end + 4].copy_from_slice(&new_len.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A clean footer has no column-chunk metadata and publishes without a loss notice.
+    #[test]
+    fn a_clean_footer_has_no_column_chunk_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), None);
+        assert!(!column_chunks_have_metadata(&path).unwrap());
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(0, n, Value::Int(4));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+    }
+
+    /// Field 8 is visible to the footer inspection even though `parquet` 60.2 skips it. Publishing
+    /// refuses before replacing the source, so no unreported metadata loss occurs.
+    #[test]
+    fn column_chunk_metadata_is_detected_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), None);
+        with_column_chunk_metadata(&path);
+        assert!(column_chunks_have_metadata(&path).unwrap());
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(0, n, Value::Int(4));
+        let before = std::fs::read(&path).unwrap();
+        let error = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(error.contains("column chunk has key-value metadata"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// An edit is written back with nothing said: the file reads back as the layer, unchanged rows
