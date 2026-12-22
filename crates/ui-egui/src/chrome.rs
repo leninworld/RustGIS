@@ -4262,8 +4262,9 @@ mod tests {
         }
     }
 
-    /// The status bar's long scale list keeps its solid scroll bar beside the labels, and a click
-    /// below the handle scrolls the list without closing it (#5353).
+    /// From the bottom status bar, the long scale list opens upward into the available window
+    /// height, keeps its solid scroll bar beside the labels, and a click below the handle scrolls
+    /// the list without closing it (#5353, #5357).
     #[test]
     fn the_status_scale_list_scroll_bar_scrolls_and_keeps_open() {
         use egui_kittest::kittest::Queryable;
@@ -4275,18 +4276,20 @@ mod tests {
             .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
             .build_ui_state(
                 |ui, app: &mut RustGisApp| {
-                    let tokens = Tokens::get(ui.ctx());
-                    ui.horizontal(|ui| readouts(app, ui, &tokens));
+                    egui::Panel::bottom("test_status").exact_size(26.0).show(ui, |ui| {
+                        let tokens = Tokens::get(ui.ctx());
+                        ui.horizontal(|ui| readouts(app, ui, &tokens));
+                    });
                 },
                 app,
             );
         h.run_steps(2);
-        let opener = h.get_by_role_and_label(egui::accesskit::Role::Button, "▾").rect().center();
-        h.event(egui::Event::PointerMoved(opener));
+        let opener = h.get_by_role_and_label(egui::accesskit::Role::Button, "▾").rect();
+        h.event(egui::Event::PointerMoved(opener.center()));
         h.run();
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton {
-                pos: opener,
+                pos: opener.center(),
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
@@ -4299,10 +4302,12 @@ mod tests {
         let first = h.get_by_label("1:1,000").rect();
         let last = h.get_by_label("1:40,000").rect();
         assert!(last.bottom() > h.ctx.content_rect().bottom(), "the long scale list needs its scroll bar");
+        let visible_height = opener.top() - first.top();
+        assert!(visible_height > 120.0, "the upward-opening menu uses the room above the bottom status bar: {visible_height}");
 
         // The solid bar has its own gutter: this point is beside the label row, inside the popup,
         // and low enough to be below the handle while the list is at the top.
-        let bar = pos2(first.right() + 7.0, (first.top() + 280.0).min(h.ctx.content_rect().bottom() - 12.0));
+        let bar = pos2(first.right() + 7.0, opener.top() - 12.0);
         assert!(bar.x > first.right() && h.ctx.content_rect().contains(bar), "the scroll bar is beside the scale label: {bar:?}");
         h.event(egui::Event::PointerMoved(bar));
         h.run();
