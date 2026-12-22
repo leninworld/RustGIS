@@ -2780,6 +2780,32 @@ fn emptied_note(output: &str, emptied: usize, losses: &mut Vec<LossMessage>) {
     });
 }
 
+/// The numbered raster files a tool writes beside the output path it was given. PCA writes one
+/// file per component instead of the declared path; its inverse writes one per reconstructed
+/// image. The number stays as text so an unexpectedly large one is still loaded, not dropped by
+/// an integer conversion.
+fn numbered_output<'a>(tool: &str, requested: &str, written: &'a str) -> Option<(&'static str, &'a str)> {
+    let kind = match tool {
+        "principal_component_analysis" => "comp",
+        "inverse_pca" => "img",
+        _ => return None,
+    };
+    let requested = Path::new(requested).file_stem()?.to_str()?;
+    let written = Path::new(written).file_stem()?.to_str()?;
+    let number = written.strip_prefix(requested)?.strip_prefix('_')?.strip_prefix(kind)?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some((kind, number))
+}
+
+/// Compares non-negative whole numbers held as decimal text, without a size limit.
+fn numeric_text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn significant(n: &str) -> &str {
+        let n = n.trim_start_matches('0');
+        if n.is_empty() { "0" } else { n }
+    }
+    let (a_number, b_number) = (significant(a), significant(b));
+    a_number.len().cmp(&b_number.len()).then_with(|| a_number.cmp(b_number)).then_with(|| a.len().cmp(&b.len())).then_with(|| a.cmp(b))
+}
+
 /// Turns a finished run into layers and messages. `files` are the new files in the working
 /// folder (by file name), `lines` what the runner printed (its last line, if JSON, holds the
 /// tool's structured results), `dir` the native working folder if there is one. A file's bytes
@@ -2813,45 +2839,57 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
                 p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
             })
         });
-        let Some((f, bytes)) = found.and_then(|i| files.get_mut(i)) else { continue };
-        let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
-            match csv_blocks(bytes) {
-                Ok(b) => b,
-                Err(e) => {
-                    messages.push(format!("{name}: {e}"));
-                    continue;
+        let mut found: Vec<(usize, Option<String>)> = found.into_iter().map(|i| (i, None)).collect();
+        let mut numbered: Vec<(usize, String, String)> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, (f, _))| Path::new(f).extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj"))
+            .filter_map(|(i, (f, _))| numbered_output(&job.tool, file, f).map(|(kind, number)| (i, kind.to_string(), number.to_string())))
+            .collect();
+        numbered.sort_by(|(_, _, a), (_, _, b)| numeric_text_cmp(a, b));
+        found.extend(numbered.into_iter().map(|(i, kind, number)| (i, Some(format!("{kind}{number}")))));
+        for (i, suffix) in found {
+            let Some((f, bytes)) = files.get_mut(i) else { continue };
+            let name = suffix.as_ref().map_or_else(|| name.clone(), |suffix| format!("{name} {suffix}"));
+            let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                match csv_blocks(bytes) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        messages.push(format!("{name}: {e}"));
+                        continue;
+                    }
                 }
+            } else {
+                Vec::new()
+            };
+            let mut emptied = 0;
+            if blocks.len() < 2 {
+                if let Some(l) = load_csv_part(f, bytes, &name, job, dir, &mut messages, &mut losses, &mut emptied) {
+                    layers.push(l);
+                }
+                emptied_note(&name, emptied, &mut losses);
+                continue;
             }
-        } else {
-            Vec::new()
-        };
-        let mut emptied = 0;
-        if blocks.len() < 2 {
-            if let Some(l) = load_csv_part(f, bytes, name, job, dir, &mut messages, &mut losses, &mut emptied) {
-                layers.push(l);
+            // A report made of tables of different widths (Generalized Linear Regression's model
+            // block, then its terms, #4501): each is read as its own table under its own header, so
+            // none loses the columns past the first's. The first keeps the output's name; the others
+            // are named after their header's first cell.
+            // The names given (each block's, read or not) and the tables read, which the note lists:
+            // one that wasn't read has said why.
+            let (mut given, mut read) = (Vec::new(), Vec::new());
+            for (i, block) in blocks.iter().enumerate() {
+                let block_name = if i == 0 { name.clone() } else { block_name(&name, bytes, block, &given) };
+                let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
+                if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
+                    layers.push(l);
+                    read.push(block_name.clone());
+                }
+                given.push(block_name);
             }
-            emptied_note(name, emptied, &mut losses);
-            continue;
-        }
-        // A report made of tables of different widths (Generalized Linear Regression's model
-        // block, then its terms, #4501): each is read as its own table under its own header, so
-        // none loses the columns past the first's. The first keeps the output's name; the others
-        // are named after their header's first cell.
-        // The names given (each block's, read or not) and the tables read, which the note lists:
-        // one that wasn't read has said why.
-        let (mut given, mut read) = (Vec::new(), Vec::new());
-        for (i, block) in blocks.iter().enumerate() {
-            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &given) };
-            let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
-            if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
-                layers.push(l);
-                read.push(block_name.clone());
+            emptied_note(&name, emptied, &mut losses);
+            if !read.is_empty() {
+                messages.push(blocks_note(&name, blocks.len(), &read));
             }
-            given.push(block_name);
-        }
-        emptied_note(name, emptied, &mut losses);
-        if !read.is_empty() {
-            messages.push(blocks_note(name, blocks.len(), &read));
         }
     }
     // Statistics and other results the tool returns rather than writes (paths of the outputs,

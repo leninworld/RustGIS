@@ -1169,6 +1169,48 @@ fn u32_tiff(px: [u32; 4], nodata: Option<&str>, rotated: bool) -> Vec<u8> {
     out.into_inner()
 }
 
+/// PCA and Inverse PCA write numbered rasters beside the output path they are given. Every one
+/// comes back as a distinctly named layer, in numeric rather than directory order (#5339).
+#[test]
+fn pca_numbered_rasters_all_come_back_in_numeric_order() {
+    let run = |tool: &str, kind: &str, returned: &[(u32, u32)]| {
+        let job = Job {
+            tool: tool.into(),
+            name: "PCA".into(),
+            files: Vec::new(),
+            args: Vec::new(),
+            outputs: vec![("output.tif".into(), "Reduced".into())],
+            crs: Crs::from_epsg(32723).unwrap(),
+            own: None,
+            first: None,
+            notes: Vec::new(),
+            staging: None,
+        };
+        let mut files = returned
+            .iter()
+            .map(|(number, value)| (format!("output_{kind}{number}.tif"), u32_tiff([*value; 4], None, false)))
+            .collect::<Vec<_>>();
+        let result = finish(&job, &mut files, &[], None);
+        let Output::Layers(layers) = result.output else { panic!("layers") };
+        let values = layers
+            .iter()
+            .map(|layer| {
+                let OutputLayer::Raster { name, file_name, bytes } = layer else { panic!("a raster: {layer:?}") };
+                let raster = rustgis_data::raster::read_bytes(file_name, bytes).unwrap();
+                (name.clone(), raster.bands[0].data[0])
+            })
+            .collect::<Vec<_>>();
+        assert!(result.messages.is_empty() && result.losses.is_empty(), "{:?} {:?}", result.messages, result.losses);
+        values
+    };
+
+    assert_eq!(
+        run("principal_component_analysis", "comp", &[(10, 110), (2, 102), (1, 101)]),
+        [("Reduced comp1".into(), 101.0), ("Reduced comp2".into(), 102.0), ("Reduced comp10".into(), 110.0)]
+    );
+    assert_eq!(run("inverse_pca", "img", &[(2, 202), (1, 201)]), [("Reduced img1".into(), 201.0), ("Reduced img2".into(), 202.0)]);
+}
+
 /// Panchromatic Sharpening's default output, one `UInt32` band of packed colour `0xAABBGGRR`,
 /// comes back as red, green, blue and alpha byte bands, exact: held as one band of 32-bit floats,
 /// its red byte was lost and it drew grey (#2594). A band of IDs or counts stays as written.
