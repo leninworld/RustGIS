@@ -695,6 +695,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     // waits (the command line, Python), landing as the map draws on the desktop.
     s.wait_in_place_raster_reads();
     say_opened_raster_losses(s);
+    say_opened_source_notes(s);
     repair_and_report_opened_views(s, report_views);
     Ok(())
 }
@@ -731,6 +732,30 @@ fn say_opened_raster_losses(s: &mut Session) {
         }
     }
     super::raster::say_losses(s, lost);
+}
+
+/// What opening a saved vector source lost or assumed, said again as the project opens. A source
+/// still opening off the window is said by [`Session::notice_landed_rasters`] when it lands.
+fn say_opened_source_notes(s: &mut Session) {
+    let notes: Vec<_> = s
+        .project
+        .maps
+        .iter_mut()
+        .flat_map(|map| &mut map.layers)
+        .flat_map(|layer| {
+            let name = layer.name.clone();
+            layer
+                .source
+                .as_mut()
+                .map(|source| source.take_read_notes())
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |note| note.prefixed(&name))
+        })
+        .collect();
+    for note in notes {
+        s.say(note);
+    }
 }
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {

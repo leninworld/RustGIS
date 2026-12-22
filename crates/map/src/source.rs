@@ -245,6 +245,10 @@ pub struct SourceLayer {
     /// with the count of the read that first gave it, not again on each redraw.
     #[serde(skip)]
     read_note_kinds: Vec<String>,
+    /// A saved source's opening notes still need to be queued when its synchronous or asynchronous
+    /// open lands.
+    #[serde(skip)]
+    saved_opening_notes: bool,
     #[serde(skip)]
     window: Option<Window>,
     /// How positions in the current window relate to positions in the layer.
@@ -1562,6 +1566,7 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
+            saved_opening_notes: _,
             window: _,
             render_lod: _,
             render_view: _,
@@ -2360,12 +2365,29 @@ impl SourceLayer {
 
     /// Opens a linked layer with its saved field order where the file supports name-based reads.
     pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.open_fields(fields, false)
+        let opened = self.open_fields(fields, false);
+        self.finish_saved_open(opened)
     }
 
     /// Reopens an assigned point cloud off the frame while restoring its project.
     pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.open_fields(fields, true)
+        self.saved_opening_notes = true;
+        let opened = self.open_fields(fields, true);
+        self.finish_saved_open(opened)
+    }
+
+    fn finish_saved_open(&mut self, opened: Result<(), String>) -> Result<(), String> {
+        if let Err(error) = opened {
+            self.saved_opening_notes = false;
+            return Err(error);
+        }
+        if self.saved_opening_notes
+            && let Some(notes) = self.info().map(|info| info.notes.clone())
+        {
+            self.saw_read_notes(&notes);
+            self.saved_opening_notes = false;
+        }
+        Ok(())
     }
 
     /// The DuckDB database file whose table this layer shows converted, when it shows a table of a
@@ -3297,6 +3319,7 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
+            saved_opening_notes: _,
             window: _,
             row_order: _,
             row_order_refused: _,
@@ -3983,6 +4006,7 @@ impl SourceLayer {
             not_utf8_said: _,
             read_notes: _,
             read_note_kinds: _,
+            saved_opening_notes: _,
             gdal,
             duckdb,
             postgis,
@@ -4435,6 +4459,39 @@ mod tests {
             let mut copy = super::SourceLayer { window: Some(a_window(0.0)), reads: 1, area_counts: ambiguous(), ..Default::default() };
             assert!(live.take_noted(&mut copy, true));
         }
+    }
+
+    #[test]
+    fn a_saved_sources_opening_notes_are_queued_when_its_off_frame_open_lands() {
+        use std::sync::{Arc, atomic::AtomicU8};
+
+        let handle = Arc::new(ReadFailure {
+            info: rustgis_data::source::SourceInfo {
+                name: "Noted fixture".into(),
+                format: "test",
+                geometry_type: rustgis_data::GeometryType::Point,
+                fields: Vec::new(),
+                extent: rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0),
+                count: None,
+                crs: "EPSG:4326".into(),
+                indexed: false,
+                notes: ["opening note"].into_iter().collect(),
+                zm_dropped: false,
+            },
+            outcome: Arc::new(AtomicU8::new(3)),
+        }) as Arc<dyn rustgis_data::source::FeatureSource>;
+        let opening = super::OpeningState::new();
+        let mut source = super::SourceLayer {
+            path: Some("https://example.test/noted.fgb".into()),
+            opening: Some(opening.clone()),
+            ..Default::default()
+        };
+
+        source.open_saved(&[]).unwrap();
+        assert!(source.take_read_notes().is_empty());
+        *opening.lock().unwrap() = Some(Ok(handle));
+        source.open_for_fields(&[]).unwrap();
+        assert_eq!(source.take_read_notes(), ["opening note"]);
     }
 
     /// A failure back after a recovery that read no window, as a whole-source draw's, isn't the

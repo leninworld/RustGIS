@@ -1566,7 +1566,7 @@ fn layer_files_and_imported_maps_say_when_a_saved_conversion_stands_in() {
 }
 
 #[test]
-fn project_open_does_not_repeat_ordinary_source_conversion_notes() {
+fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() {
     use rustgis_engine::map::source::SourceLayer;
 
     let f = Fixture::new("restore-source-notes");
@@ -1582,8 +1582,20 @@ fn project_open_does_not_repeat_ordinary_source_conversion_notes() {
     let handle = rustgis_engine::data::source::open_path(&path, None).unwrap();
     let source = SourceLayer::from_path(path.to_str().unwrap(), None, handle);
     assert!(source.info().unwrap().notes.iter().any(|note| note.contains("1 features had unreadable geometry")));
+    let clean_path = f.file("clean.geojson");
+    std::fs::write(
+        &clean_path,
+        r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[9,49]}}
+        ]}"#,
+    )
+    .unwrap();
+    let clean_handle = rustgis_engine::data::source::open_path(&clean_path, None).unwrap();
+    let clean_source = SourceLayer::from_path(clean_path.to_str().unwrap(), None, clean_handle);
+    assert!(clean_source.info().unwrap().notes.is_empty());
     let mut s = session();
     let id = s.map_mut().add_streamed("Survey", source);
+    let clean_id = s.map_mut().add_streamed("Clean", clean_source);
     let project = f.file("survey.rgis");
     s.run("project.saveAs", &json!({"path": project})).unwrap();
     drop(s);
@@ -1594,9 +1606,14 @@ fn project_open_does_not_repeat_ordinary_source_conversion_notes() {
     let notes = &reopened.map().layer(id).unwrap().source.as_ref().unwrap().info().unwrap().notes;
     assert!(notes.iter().any(|note| note.contains("1 features had unreadable geometry")));
     let notices = reopened.notices_since(mark);
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].text.starts_with("Opened "), "{notices:?}");
+    assert_eq!(
+        notices.iter().filter(|notice| notice.text.contains("Survey: 1 features had unreadable geometry")).count(),
+        1,
+        "{notices:?}"
+    );
+    assert!(!notices.iter().any(|notice| notice.text.contains("Clean:")), "{notices:?}");
     assert_eq!(first_point(&loaded(&reopened, id)), Coord::new(8.0, 48.0));
+    assert_eq!(first_point(&loaded(&reopened, clean_id)), Coord::new(9.0, 49.0));
 }
 
 #[test]
