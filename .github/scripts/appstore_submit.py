@@ -25,9 +25,10 @@ script of the same name (MIT). It talks to the
 App Store Connect REST API v1 directly using only the Python standard library and the
 `openssl` binary (for ES256 JWT signing), so no third-party code handles the API key:
 
-1. polls App Store Connect until the uploaded build's `processingState` is `VALID`;
-2. finds an editable App Store version for the platform (`IOS` or `MAC_OS`), or creates one
-   with `releaseType` set to `AFTER_APPROVAL` (automatic release once App Review passes);
+1. finds an App Store version for the platform (`IOS` or `MAC_OS`) and exits successfully if
+   that version is already submitted, or creates/updates an editable version with `releaseType`
+   set to `AFTER_APPROVAL` (automatic release once App Review passes);
+2. polls App Store Connect until the uploaded build's `processingState` is `VALID`;
 3. attaches the processed build to that version;
 4. updates "What's New" text on the version's localization(s);
 5. when `--submit` is passed, creates (or reuses) a `reviewSubmissions` record, adds the
@@ -717,7 +718,13 @@ def release_to_app_store(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict:
-    """Runs the full post-upload flow: wait for build, configure version, attach, and submit."""
+    """Runs the full post-upload flow: configure version, wait for build, attach, and submit."""
+    version_id, action = ensure_app_store_version(
+        app_id, platform, version, release_type, token_provider, request
+    )
+    if version_id is None:
+        return {"build_id": None, "version_id": None, "action": action, "submission_id": None}
+
     build_id = wait_for_build(
         app_id,
         platform,
@@ -730,11 +737,6 @@ def release_to_app_store(
         sleep=sleep,
         clock=clock,
     )
-    version_id, action = ensure_app_store_version(
-        app_id, platform, version, release_type, token_provider, request
-    )
-    if version_id is None:
-        return {"build_id": build_id, "version_id": None, "action": action, "submission_id": None}
 
     locales: list[str] = []
     if action == "ready_for_review":
