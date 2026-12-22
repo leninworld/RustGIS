@@ -381,7 +381,7 @@ mod tests {
             )
             .is_some()
         );
-        assert!(h.query_by_label("edit.convertField").is_none());
+        assert!(h.query_by_label_contains("edit.convertField").is_none());
 
         h.get_by_label("Include two-digit years").click();
         h.run_steps(2);
