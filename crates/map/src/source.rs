@@ -3436,6 +3436,8 @@ impl SourceLayer {
         self.null_text = Tally::default();
         self.not_utf8 = Tally::default();
         self.read_notes.clear();
+        self.opening_notes.clear();
+        self.opening_notes_said = None;
         self.error_said.clone_from(&self.error);
         self.shared = (self.history(), self.error.clone());
         self.display_read_said = self.reads;

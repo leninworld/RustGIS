@@ -1694,6 +1694,21 @@ fn project_open_waits_for_date_scanning_fgb_and_says_its_opening_note_in_place()
         1,
         "{notices:?}"
     );
+
+    // Revoking authority during the in-place FlatGeobuf wait fails `project.open` instead of
+    // silently leaving the source pending without its opening notes.
+    let mut revoked = session();
+    let before = revoked.project.name.clone();
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let still = {
+        let checks = checks.clone();
+        std::sync::Arc::new(move || checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+            as rustgis_engine::data::source::remote::Still
+    };
+    let err =
+        rustgis_engine::data::source::remote::with_still(still, || revoked.run("project.open", &json!({"path": project}))).unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(revoked.project.name, before);
 }
 
 #[test]
