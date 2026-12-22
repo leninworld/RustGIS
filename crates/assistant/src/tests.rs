@@ -1916,10 +1916,23 @@ fn list_layers_with_a_local_archive_uses_the_approval_flow() {
     use rustgis_engine::{
         map::{TileKind, TileLayer},
         policy::{Outcome, Scope},
+        render::rustgis_tiles::{mvt, pmtiles},
     };
 
+    let dir = tempfile::tempdir().unwrap();
+    let pm = dir.path().join("approved.pmtiles");
+    let metadata = pmtiles::NewArchive {
+        tile_type: pmtiles::TileType::Mvt,
+        gzipped_tiles: false,
+        bounds: [-180.0, -85.0, 180.0, 85.0],
+        metadata: json!({"vector_layers": [{"id": "roads"}]}),
+    };
+    std::fs::write(&pm, pmtiles::write(vec![(0, 0, 0, mvt::encode(&mvt::Tile { layers: Vec::new() }))], &metadata).unwrap()).unwrap();
+    let pm_url = pm.to_string_lossy().to_string();
+    pmtiles::info_blocking(&pm_url, std::time::Duration::from_secs(5)).unwrap();
+
     let mut s = Session::new(Project::default());
-    s.map_mut().tiles.push(TileLayer::new("Local MBTiles", TileKind::MbTiles, "/outside/local.mbtiles"));
+    s.map_mut().tiles.push(TileLayer::new("Local PMTiles", TileKind::PmTiles, pm_url));
     let call = ToolCall { id: "list-local-tiles".into(), name: "list_layers".into(), args: json!({}) };
     let engine = tools::policy_call(&call).unwrap().unwrap();
     let live = std::sync::Arc::new(tools::Live::default());
@@ -1931,7 +1944,8 @@ fn list_layers_with_a_local_archive_uses_the_approval_flow() {
     assert!(unapproved.message().contains("approval"), "{unapproved}");
     let text = tools::run(&mut s, &call, scope.clone(), Some(pending.allow())).unwrap();
     let listed: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(listed["tileLayers"][0]["name"], "Local MBTiles");
+    assert_eq!(listed["tileLayers"][0]["name"], "Local PMTiles");
+    assert_eq!(listed["tileLayers"][0]["sourceLayers"], json!(["roads"]), "{text}");
     assert!(listed.get("notices").is_none(), "{text}");
 
     live.0.store(false, std::sync::atomic::Ordering::SeqCst);

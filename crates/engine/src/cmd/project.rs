@@ -2120,7 +2120,7 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
     if !archive_metadata && skipped_archives > 0 {
         let noun = if skipped_archives == 1 { "tile archive" } else { "tile archives" };
         s.notify(
-            format!("Source-layer names of {skipped_archives} {noun} were omitted because archive metadata was not read without approval or access."),
+            format!("Source-layer names were not read for {skipped_archives} {noun}: archive metadata needs approval or access here."),
             false,
         );
     }
