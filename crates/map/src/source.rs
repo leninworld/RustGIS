@@ -2360,12 +2360,12 @@ impl SourceLayer {
 
     /// Opens a linked layer with its saved field order where the file supports name-based reads.
     pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.open_fields(fields, false)
+        self.open_fields(fields, false, false)
     }
 
-    /// Reopens an assigned point cloud off the frame while restoring its project.
-    pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
-        self.open_fields(fields, true)
+    /// Restores a saved source, reopening point clouds off the frame when the session asks.
+    pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field], defer_point_clouds: bool) -> Result<(), String> {
+        self.open_fields(fields, true, defer_point_clouds)
     }
 
     /// The DuckDB database file whose table this layer shows converted, when it shows a table of a
@@ -2510,8 +2510,12 @@ impl SourceLayer {
 
     /// Whether opening the saved source starts a native local LAS or LAZ read.
     pub fn reopens_assigned_point_cloud(&self) -> bool {
-        if self.lidar_crs.is_none()
-            || self.postgis.is_some()
+        self.lidar_crs.is_some() && self.reopens_point_cloud()
+    }
+
+    /// Whether opening the saved source starts a native local LAS, LAZ or virtual point-cloud read.
+    pub fn reopens_point_cloud(&self) -> bool {
+        if self.postgis.is_some()
             || self.mysql.is_some()
             || self.sqlserver.is_some()
             || self.path.as_deref().is_some_and(rustgis_data::source::is_remote_name)
@@ -2522,9 +2526,9 @@ impl SourceLayer {
         name.is_some_and(rustgis_data::vpc::is_cloud_path)
     }
 
-    fn open_fields(&mut self, fields: &[rustgis_data::Field], restoring: bool) -> Result<(), String> {
+    fn open_fields(&mut self, fields: &[rustgis_data::Field], restoring: bool, defer_point_clouds: bool) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
-        let _ = restoring;
+        let _ = (restoring, defer_point_clouds);
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
         if self.reconnect_required {
             self.error = Some(RECONNECT_REQUIRED.into());
@@ -2584,7 +2588,7 @@ impl SourceLayer {
             return self.open_remote(&url);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let reopen_point_cloud = restoring && self.reopens_assigned_point_cloud();
+        let reopen_point_cloud = restoring && (self.reopens_assigned_point_cloud() || defer_point_clouds && self.reopens_point_cloud());
         let src = if let Some(pg) = &self.postgis {
             open_postgis(pg)
         } else if let Some(my) = &self.mysql {

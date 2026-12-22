@@ -28693,6 +28693,39 @@ fn lidar_point_clouds() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A window restores a saved local point cloud off the frame even when no CRS override was
+/// saved, while a headless session opens it directly and never enters the bounded pending wait.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saved_point_cloud_without_lidar_crs_follows_session_open_policy() {
+    let dir = std::env::temp_dir().join(format!("rustgis-lidar-no-crs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cloud = dir.join("survey.las");
+    std::fs::write(&cloud, las_bytes(&[(10.0, 50.0, 300.0, 2)])).unwrap();
+    let project = dir.join("survey.rgis");
+    let mut saved = Session::new(Project::default());
+    saved.run("layer.addData", &json!({"path": cloud})).unwrap();
+    assert!(saved.map().layers[0].source.as_ref().unwrap().lidar_crs.is_none());
+    saved.run("project.save", &json!({"path": project})).unwrap();
+
+    let mut window = Session::new(Project::default());
+    window.in_place_wait = false;
+    window.run("project.open", &json!({"path": project})).unwrap();
+    let window_source = window.map().layers[0].source.as_ref().unwrap();
+    assert!(window_source.is_pending(), "the window must restore the point cloud off the frame");
+    assert!(!window_source.is_open());
+
+    let mut headless = Session::new(Project::default());
+    headless.run("project.open", &json!({"path": project})).unwrap();
+    let headless_source = headless.map().layers[0].source.as_ref().unwrap();
+    assert!(headless_source.is_open(), "the headless session must restore the point cloud directly");
+    assert!(!headless_source.is_pending());
+
+    drop((saved, window, headless));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The fixture `schema/fixtures/vpc_layer.rgis` (a project saved with a `.vpc` layer) reopens its
 /// tiles through the list beside it: every point, and no loss said.
 #[test]
