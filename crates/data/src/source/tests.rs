@@ -6,6 +6,20 @@ use rustgis_geom::{Coord, lonlat_to_merc};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[test]
+fn other_srid_losses_are_counted_and_clean_columns_are_silent() {
+    assert!(other_srid_note(4326, 0).is_none());
+    let one = other_srid_note(4326, 1).unwrap();
+    assert_eq!(one.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert_eq!(one.text, "the column doesn't fix a coordinate system: 1 row was left out because its SRID isn't EPSG:4326");
+    let several = other_srid_note(3857, 7).unwrap();
+    assert_eq!(several.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert!(several.text.contains("7 rows were left out") && several.text.ends_with("EPSG:3857"), "{}", several.text);
+
+    let unchecked = other_srid_unchecked_note(26910, 10);
+    assert!(unchecked.contains("couldn't be checked within 10 s") && unchecked.contains("EPSG:26910"), "{unchecked}");
+}
+
 /// Builds a minimal synthetic X.509 v3 CA certificate in DER and PEM for offline CA-loader tests.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn synthetic_ca_cert() -> (Vec<u8>, String) {

@@ -7664,6 +7664,7 @@ fn land_live(
     let single = probed.len() == 1;
     let empty_before = super::map_is_empty(s);
     let (mut ids, mut features, mut streamed, mut empty) = (Vec::new(), 0u64, false, 0usize);
+    let mut empty_losses = Vec::new();
     for Probed { table: t, families } in probed {
         // A table that fails doesn't stop the others.
         let fail = |s: &mut Session, e: String| -> Result<(), String> {
@@ -7701,14 +7702,15 @@ fn land_live(
                     continue;
                 }
             };
-            if src.info().count == Some(0) {
-                continue;
-            }
             let name = match ps(p, "name").map(str::trim).filter(|n| !n.is_empty() && single && !mixed) {
                 Some(n) => n.to_string(),
                 None if mixed => format!("{} ({})", t.display(), family.label()),
                 None => t.display(),
             };
+            if src.info().count == Some(0) {
+                empty_losses.extend(src.info().notes.iter().filter(|note| note.loss.is_some()).cloned().map(|note| note.prefixed(&name)));
+                continue;
+            }
             let (database, table, family, crs) = (original.clone(), t.label(), Some(family), crs.map(str::to_string));
             let (pg, my, ms);
             let origin = match live {
@@ -7771,7 +7773,11 @@ fn land_live(
         } else {
             format!("{label}: none of its tables could be added")
         };
-        return Err(with_left(error, &said));
+        let losses: Vec<String> = empty_losses.iter().map(|note| note.text.clone()).collect();
+        return Err(with_left(with_left(error, &said), &losses));
+    }
+    for note in empty_losses {
+        s.say(note);
     }
     if empty_before {
         s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
@@ -14764,6 +14770,53 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    /// An unconstrained PostGIS column whose first row is a point in EPSG:4326 and second is a
+    /// polygon in EPSG:3857 reaches `layer.addDatabase` as two one-row layers. Each family's SRID
+    /// is inferred from that family, rather than silently leaving out the polygon.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn add_database_keeps_mixed_families_with_different_srids() {
+        struct Cleanup(String, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(mut db) = postgres::Client::connect(&self.0, postgres::NoTls) {
+                    let _ = db.batch_execute(&format!("DROP TABLE IF EXISTS public.{}", self.1));
+                }
+            }
+        }
+
+        let Ok(address) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let direct = address.trim_start_matches("postgres:").to_string();
+        let mut db = postgres::Client::connect(&direct, postgres::NoTls).unwrap_or_else(|e| panic!("{e}"));
+        let table = format!("rustgis_add_mixed_srid_{}", std::process::id());
+        let _cleanup = Cleanup(direct, table.clone());
+        db.batch_execute(&format!(
+            "CREATE TABLE public.{table} (id integer PRIMARY KEY, geom geometry); \
+             INSERT INTO public.{table} VALUES \
+             (1, ST_SetSRID(ST_Point(1, 2), 4326)), \
+             (2, ST_SetSRID(ST_MakeEnvelope(0, 0, 1000, 1000), 3857))"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        let mut session = Session::new(crate::Project::default());
+        let mark = session.notice_mark();
+        let result = session
+            .run("layer.addDatabase", &json!({"database": address, "layer": format!("public.{table}")}))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(result["features"].as_u64(), Some(2), "{result}");
+        let mut layers: Vec<_> = session.map().layers.iter().map(|layer| (layer.dataset.geometry_type, layer.feature_count())).collect();
+        layers.sort_by_key(|(geometry, _)| *geometry as u8);
+        assert_eq!(layers.len(), 2, "{layers:?}");
+        assert!(layers.contains(&(rustgis_data::GeometryType::Point, Some(1))), "{layers:?}");
+        assert!(layers.contains(&(rustgis_data::GeometryType::Polygon, Some(1))), "{layers:?}");
+        assert!(
+            session.notices_since(mark).iter().all(|notice| notice.loss() != Some(rustgis_data::loss::LossCode::DroppedFeature)),
+            "{:?}",
+            session.notices_since(mark)
+        );
+    }
 
     /// A Shapefile's or GrADS descriptor's parts share one wait: run out before a part is asked
     /// for, it is the download's own deadline, a network timeout said with the large-file hint, its

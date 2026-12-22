@@ -369,7 +369,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         let schema_notes = schema_change_notes(l, &old_fields, partial);
         s.notify(format!("{name}: edits discarded; {n} rows loaded again from {}", edit.origin.table), false);
         emit_load_limit_notice(s, &name, n as u64, editable.matched, limit);
-        emit_editable_read_notes(s, &name, editable.skipped, unread, parts);
+        emit_editable_read_notes(s, &name, src.other_srid_note(editable.other_srid), editable.skipped, unread, parts);
         for note in schema_notes {
             s.say(note);
         }
@@ -588,7 +588,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             emit_load_limit_notice(s, &layer_name, n, editable.matched, limit);
             let unread = rustgis_data::source::unread_dates_note(&info.fields, &editable.unread_dates);
             let parts = rustgis_data::source::part_kept_note(editable.part_kept);
-            emit_editable_read_notes(s, &layer_name, editable.skipped, unread, parts);
+            emit_editable_read_notes(s, &layer_name, src.other_srid_note(editable.other_srid), editable.skipped, unread, parts);
             if !editable.writable {
                 s.notify(format!("{layer_name}: this user can't insert, update or delete its rows, so edits can't be saved to it"), false);
             }
@@ -647,10 +647,14 @@ fn emit_load_limit_notice(s: &mut Session, layer_name: &str, loaded: u64, matche
 fn emit_editable_read_notes(
     s: &mut Session,
     name: &str,
+    other_srid: Option<rustgis_data::loss::Note>,
     skipped: u64,
     unread: Option<rustgis_data::loss::Note>,
     parts: Option<rustgis_data::loss::Note>,
 ) {
+    if let Some(note) = other_srid {
+        s.say(note.prefixed(name));
+    }
     if let Some(note) = rustgis_data::source::postgis::skipped_editable_note(skipped) {
         s.say(note.prefixed(name));
     }
@@ -1262,13 +1266,26 @@ mod tests {
         // Clean read emits nothing.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 5, 5, 100);
-        super::emit_editable_read_notes(&mut s, "Parcels", 0, None, None);
+        super::emit_editable_read_notes(&mut s, "Parcels", None, 0, None, None);
         assert!(s.notices_since(mark).is_empty());
+
+        // Rows in another SRID are a counted loss at the command boundary, while zero above was
+        // silent. This is what --strict, Python and MCP consume.
+        let mark = s.notice_mark();
+        let other_srid = rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedFeature,
+            "the column doesn't fix a coordinate system: 2 rows were left out because their SRID isn't EPSG:4326",
+        );
+        super::emit_editable_read_notes(&mut s, "Parcels", Some(other_srid), 0, None, None);
+        let said = s.notices_since(mark);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
+        assert!(said[0].text.starts_with("Parcels:") && said[0].text.contains("2 rows were left out"), "{}", said[0].text);
 
         // Rows skipped below LIMIT emit DroppedFeature without the misleading LIMIT notice.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 3, 5, 100);
-        super::emit_editable_read_notes(&mut s, "Parcels", 2, None, None);
+        super::emit_editable_read_notes(&mut s, "Parcels", None, 2, None, None);
         let said = s.notices_since(mark);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
@@ -1277,7 +1294,7 @@ mod tests {
         // Rows exceeding LIMIT emit both the DroppedOverLimit notice and the DroppedFeature notice.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 99, 150, 100);
-        super::emit_editable_read_notes(&mut s, "Parcels", 1, None, None);
+        super::emit_editable_read_notes(&mut s, "Parcels", None, 1, None, None);
         let said = s.notices_since(mark);
         assert_eq!(said.len(), 2, "{said:?}");
         assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));

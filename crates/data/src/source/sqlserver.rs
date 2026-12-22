@@ -1080,12 +1080,10 @@ impl SqlServerSource {
         {
             notes.push(note);
         }
-        let rows = conn.query(&format!("SELECT TOP (1) {g}.STSrid FROM {from} t WHERE {g} IS NOT NULL"), &[])?;
+        let rows =
+            conn.query(&format!("SELECT TOP (1) {g}.STSrid FROM {from} t WHERE {g} IS NOT NULL{}", family_clause(&g, family)), &[])?;
         let raw_srid =
             rows.first().and_then(|r| int_of(at(r, 0))).and_then(|n| u32::try_from(n).ok()).unwrap_or(if geography { 4326 } else { 0 });
-        if raw_srid != 0 {
-            notes.push(format!("the column doesn't fix a coordinate system: rows in one other than EPSG:{raw_srid} are left out"));
-        }
         let mut srid = raw_srid;
         if srid == 0
             && let Some(n) = reading.as_ref().and_then(|r| r.srid_fallback)
@@ -1177,6 +1175,7 @@ impl SqlServerSource {
             pushed: None,
         };
         src.info.indexed = src.has_index();
+        src.check_other_srid();
         src.info.count = src.count_rows();
         if src.info.count != Some(0) {
             src.info.extent = src.measure();
@@ -1201,6 +1200,28 @@ impl SqlServerSource {
 
     fn has_index(&self) -> bool {
         self.conn.query("SELECT TOP (1) 1 FROM sys.spatial_indexes si JOIN sys.index_columns ic ON ic.object_id = si.object_id AND ic.index_id = si.index_id JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE si.object_id = OBJECT_ID(@P1) AND c.name = @P2", &[&self.table.sql_from(), &self.table.column]).ok().is_some_and(|r| !r.is_empty())
+    }
+
+    /// Counts rows omitted only because their row-level SRID differs from the first geometry's,
+    /// within the same bound as the other opening probes.
+    fn check_other_srid(&mut self) {
+        if self.raw_srid == 0 {
+            return;
+        }
+        let g = ident(&self.table.column);
+        let filter = format!("{g} IS NOT NULL AND {g}.STSrid <> {}{}", self.raw_srid, family_clause(&g, self.family));
+        let sql = format!("SELECT COUNT_BIG(*) FROM {} t WHERE {filter}", self.from);
+        match self.conn.query_within(&sql, &[], PROBE_TIMEOUT) {
+            Ok(Some(rows)) => match first_count(&rows) {
+                Some(rows) => {
+                    if let Some(note) = super::other_srid_note(i64::from(self.raw_srid), rows) {
+                        self.info.notes.push(note);
+                    }
+                }
+                None => self.info.notes.push(super::other_srid_unchecked_note(i64::from(self.raw_srid), PROBE_TIMEOUT)),
+            },
+            Ok(None) | Err(_) => self.info.notes.push(super::other_srid_unchecked_note(i64::from(self.raw_srid), PROBE_TIMEOUT)),
+        }
     }
 
     fn count_rows(&self) -> Option<u64> {
@@ -2007,6 +2028,34 @@ mod tests {
         assert!(!said.contains("Config::"), "{said}");
         // Other TLS failures keep their own words.
         assert!(tls("protocol version not supported").contains("protocol version"));
+    }
+
+    #[test]
+    #[ignore = "needs a live SQL Server database with table creation rights in RUSTGIS_TEST_MSSQL"]
+    fn sqlserver_live_other_srids_are_counted_and_clean_tables_are_silent() {
+        let Ok(address) = std::env::var("RUSTGIS_TEST_MSSQL") else { return };
+        let super::super::duckdb::Database::Sqlserver(address) = super::super::duckdb::Database::parse(&address) else {
+            panic!("not a connection")
+        };
+        let conn = connect(&address, true).unwrap_or_else(|e| panic!("{e}"));
+        let run = |sql: &str| conn.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let name = format!("rustgis_srid_test_{}", std::process::id());
+        run(&format!("DROP TABLE IF EXISTS dbo.{name}_mixed, dbo.{name}_clean"));
+        run(&format!("CREATE TABLE dbo.{name}_mixed (id INT PRIMARY KEY, g geometry NOT NULL)"));
+        run(&format!("INSERT INTO dbo.{name}_mixed VALUES (1, geometry::Point(1, 2, 4326)), (2, geometry::Point(3, 4, 3857))"));
+        run(&format!("CREATE TABLE dbo.{name}_clean (id INT PRIMARY KEY, g geometry NOT NULL)"));
+        run(&format!("INSERT INTO dbo.{name}_clean VALUES (1, geometry::Point(1, 2, 4326)), (2, geometry::Point(3, 4, 4326))"));
+        let open = |suffix: &str| {
+            let table = find_table(&conn, &format!("{name}_{suffix}")).unwrap_or_else(|e| panic!("{e}"));
+            SqlServerSource::open(conn.clone(), table, Some(Family::Points), None).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let mixed = open("mixed");
+        let losses: Vec<_> = mixed.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)).collect();
+        assert_eq!(losses.len(), 1, "{:?}", mixed.info().notes);
+        assert!(losses[0].contains("1 row was left out") && losses[0].contains("EPSG:"), "{}", losses[0].text);
+        let clean = open("clean");
+        run(&format!("DROP TABLE dbo.{name}_mixed; DROP TABLE dbo.{name}_clean"));
+        assert!(!clean.info().notes.iter().any(|n| n.contains("doesn't fix a coordinate system")), "{:?}", clean.info().notes);
     }
 
     /// `RUSTGIS_TEST_MSSQL=… cargo test -- --ignored sqlserver_live_zm`: creates and drops two
