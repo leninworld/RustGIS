@@ -228,8 +228,16 @@ pub(crate) fn selects_layer(name: &str, args: &Value) -> bool {
 }
 
 /// The executor's strict envelope is the only input to engine planning.
+fn list_layers_params(args: &Value) -> Value {
+    json!({
+        "nameFilter": str_arg(args, "name_filter"),
+        "includeFields": args.get("include_fields").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
 pub fn policy_call(call: &ToolCall) -> Result<Option<Call>, String> {
     let c = match call.name.as_str() {
+        "list_layers" => Some(Call::command("info.project", list_layers_params(&call.args))),
         "run_command" => Some(Call::command(&str_arg(&call.args, "command").ok_or("command is required")?, params_arg(&call.args)?)),
         "run_tool" => Some(Call::tool(&str_arg(&call.args, "tool").ok_or("tool is required")?, params_arg(&call.args)?)),
         "run" => Some(Call::script(call.args.get("script").and_then(Value::as_str).ok_or("script is required")?)),
@@ -597,6 +605,26 @@ fn run_with_budget_inner(
     scope: Scope,
     permit: Option<Permit>,
 ) -> Result<(String, bool), Failure> {
+    if call.name == "list_layers" {
+        let engine = policy_call(call)?.ok_or("missing list adapter")?;
+        let params = list_layers_params(&call.args);
+        let result = match permit {
+            Some(p) => s.run_permitted(scope, p, &engine),
+            None => match s.review(&scope, &engine) {
+                rustgis_engine::policy::Outcome::Allowed => s.run_scoped(scope, &engine),
+                // A standalone MCP server cannot display an approval card. Its safe fallback
+                // still lists the archive as a tile layer, omitting only names stored inside it.
+                rustgis_engine::policy::Outcome::NeedsApproval(_) => {
+                    rustgis_engine::cmd::project::info_without_archive_metadata(s, &params).map_err(Into::into)
+                }
+                rustgis_engine::policy::Outcome::Refused(error) => return Err(error.into()),
+            },
+        }
+        .map_err(|e| Failure::Clean(e.map_message(|e| public_error(&e))))?;
+        let mut withheld = Withheld::default();
+        let value = public_metadata(result, 0, &mut withheld);
+        return Ok((finish_result(s, value, tokens, withheld), false));
+    }
     if matches!(call.name.as_str(), "run_command" | "run_tool") {
         if call.name == "run_command" && str_arg(&call.args, "command").is_some_and(|id| id.starts_with("ui.")) {
             return Err("ui.* commands only open panes and dialogs; the assistant can't use them".into());
@@ -640,10 +668,6 @@ fn pending_edit(s: &Session, id: &str, result: &Value) -> bool {
 fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, String> {
     let a = &call.args;
     let v = match call.name.as_str() {
-        "list_layers" => s.run(
-            "info.project",
-            &json!({"nameFilter": str_arg(a, "name_filter"), "includeFields": a.get("include_fields").and_then(Value::as_bool).unwrap_or(true)}),
-        )?,
         "search_commands" => search_commands(s, a)?,
         "search_tools" => search_tools(a)?,
         "describe_tool" => describe_tool(a)?,

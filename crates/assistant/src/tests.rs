@@ -1853,6 +1853,65 @@ fn mcp_list_layers_filters_by_name_and_drops_fields() {
     assert!(layers[0].get("fields").is_none(), "{text}");
 }
 
+/// A standalone MCP server cannot put up an approval card. It still lists local tile archives
+/// from project state at every explicit access level, without reading their internal names.
+#[test]
+fn mcp_list_layers_with_local_archives_at_each_access_level() {
+    use rustgis_engine::{
+        map::{TileKind, TileLayer},
+        render::rustgis_tiles::{mvt, pmtiles},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let pm = dir.path().join("local.pmtiles");
+    let metadata = pmtiles::NewArchive {
+        tile_type: pmtiles::TileType::Mvt,
+        gzipped_tiles: false,
+        bounds: [-180.0, -85.0, 180.0, 85.0],
+        metadata: json!({"vector_layers": [{"id": "roads"}]}),
+    };
+    std::fs::write(&pm, pmtiles::write(vec![(0, 0, 0, mvt::encode(&mvt::Tile { layers: Vec::new() }))], &metadata).unwrap()).unwrap();
+    let pm_url = pm.to_string_lossy().to_string();
+    let mb = dir.path().join("local.mbtiles");
+    std::fs::write(&mb, b"not opened by the fallback").unwrap();
+
+    for level in [crate::AssistantAccess::Ask, crate::AssistantAccess::ProjectFolder, crate::AssistantAccess::Full] {
+        let mut s = Session::new(Project::default());
+        let mut pm_tile = TileLayer::new("Local PMTiles", TileKind::PmTiles, pm_url.clone());
+        pm_tile.overlay = true;
+        s.map_mut().tiles.push(pm_tile);
+        s.map_mut().tiles.push(TileLayer::new("Local MBTiles", TileKind::MbTiles, mb.to_string_lossy()));
+        let server = mcp::Server { access_level: Some(level), ..mcp::Server::default() };
+        let (error, text) = call_tool(&server, &mut s, "list_layers", json!({}));
+        assert!(!error, "{level:?}: {text}");
+        let listed: Value = serde_json::from_str(&text).unwrap();
+        let tiles = listed["tileLayers"].as_array().unwrap();
+        assert_eq!(tiles.iter().map(|tile| tile["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Local PMTiles", "Local MBTiles"]);
+        assert!(tiles.iter().all(|tile| tile.get("sourceLayers").is_none()), "{level:?}: {text}");
+    }
+}
+
+/// The desktop Assistant/connected-agent path reviews `list_layers` as `info.project`, then the
+/// permit from the displayed approval card runs the archive metadata read.
+#[test]
+fn list_layers_with_a_local_archive_uses_the_approval_flow() {
+    use rustgis_engine::{
+        map::{TileKind, TileLayer},
+        policy::{Outcome, Scope},
+    };
+
+    let mut s = Session::new(Project::default());
+    s.map_mut().tiles.push(TileLayer::new("Local MBTiles", TileKind::MbTiles, "/outside/local.mbtiles"));
+    let call = ToolCall { id: "list-local-tiles".into(), name: "list_layers".into(), args: json!({}) };
+    let engine = tools::policy_call(&call).unwrap().unwrap();
+    let scope = Scope::assistant(42, std::sync::Arc::new(tools::Live::default()));
+    let Outcome::NeedsApproval(pending) = s.review(&scope, &engine) else { panic!("a local archive listing asks for approval") };
+    assert!(pending.review().why.contains("files"), "{}", pending.review().why);
+    let text = tools::run(&mut s, &call, scope, Some(pending.allow())).unwrap();
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed["tileLayers"][0]["name"], "Local MBTiles");
+}
+
 /// `snapshot` outside the desktop relay draws the map offscreen at the view's shape and says
 /// what it shows; saving it needs file access, and asks for approval.
 #[test]
