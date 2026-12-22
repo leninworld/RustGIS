@@ -6114,14 +6114,17 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
         let numeric: Vec<String> = layer.dataset.fields.iter().filter(|f| f.ty.is_numeric()).map(|f| f.name.clone()).collect();
         let text_f: Vec<String> = layer.dataset.fields.iter().map(|f| f.name.clone()).collect();
         let is_point = layer.geometry_type() == GeometryType::Point;
+        let renderer_kind = layer.renderer.kind_label();
+        let renderer_field = layer.renderer.field().map(str::to_owned);
         big_menu(ui, app, renderer_icon(&layer.renderer), "Primary\nSymbology", "Choose how the layer is drawn.", move |ui, app| {
-            if ui.button(tl!("Single Symbol")).clicked() {
+            if choice_row(ui, renderer_kind == "Single Symbol", tl!("Single Symbol")).clicked() {
                 let _ = app.run("layer.symbology", json!({"type": "single"}));
                 ui.close();
             }
             submenu(ui, tl!("Unique Values"), |ui| {
                 for f in &text_f {
-                    if ui.button(f).clicked() {
+                    let selected = renderer_kind == "Unique Values" && renderer_field.as_deref() == Some(f);
+                    if choice_row(ui, selected, f.as_str()).clicked() {
                         let _ = app.run("layer.symbology", json!({"type": "unique", "field": f}));
                         ui.close();
                     }
@@ -6129,7 +6132,8 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
             });
             submenu(ui, tl!("Graduated Colors"), |ui| {
                 for f in &numeric {
-                    if ui.button(f).clicked() {
+                    let selected = renderer_kind == "Graduated Colors" && renderer_field.as_deref() == Some(f);
+                    if choice_row(ui, selected, f.as_str()).clicked() {
                         let _ = app.run("layer.symbology", json!({"type": "graduated", "field": f}));
                         ui.close();
                     }
@@ -6138,7 +6142,8 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
             if is_point {
                 submenu(ui, tl!("Proportional Symbols"), |ui| {
                     for f in &numeric {
-                        if ui.button(f).clicked() {
+                        let selected = renderer_kind == "Proportional Symbols" && renderer_field.as_deref() == Some(f);
+                        if choice_row(ui, selected, f.as_str()).clicked() {
                             let _ = app.run("layer.symbology", json!({"type": "proportional", "field": f}));
                             ui.close();
                         }
@@ -7080,6 +7085,61 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The role, state and number of dots in one row of Primary Symbology, after opening its
+    /// submenu if it has one.
+    fn primary_symbology_choice(
+        app: RustGisApp,
+        submenu: Option<&str>,
+        label: &str,
+    ) -> (egui::accesskit::Role, Option<egui::accesskit::Toggled>, usize) {
+        use egui_kittest::kittest::NodeT;
+        let mut h = tab_harness(app, feature_style_groups);
+        h.get_by_label_contains("Primary").click();
+        h.run();
+        if let Some(submenu) = submenu {
+            h.get_by_label(submenu).hover();
+            h.run_steps(3);
+        }
+        let row = h.get_by_label(label);
+        let node = row.accesskit_node();
+        let state = (node.role(), node.toggled());
+        let rect = row.rect();
+        let shapes = crate::widgets::menu_shapes(h.output(), rect);
+        (state.0, state.1, crate::widgets::dots_in(&shapes, rect).len())
+    }
+
+    /// Primary Symbology marks Single Symbol as the current renderer (#5345).
+    #[test]
+    fn primary_symbology_marks_single_symbol() {
+        use egui::accesskit::{Role, Toggled};
+        let mut app = cities();
+        app.run("layer.symbology", json!({"type": "single"})).unwrap();
+        assert_eq!(primary_symbology_choice(app, None, "Single Symbol"), (Role::RadioButton, Some(Toggled::True), 1));
+    }
+
+    /// Primary Symbology marks the current Graduated Colors field (#5345).
+    #[test]
+    fn primary_symbology_marks_the_graduated_colors_field() {
+        use egui::accesskit::{Role, Toggled};
+        let mut app = cities();
+        app.run("layer.symbology", json!({"type": "graduated", "field": "pop_max"})).unwrap();
+        assert_eq!(primary_symbology_choice(app, Some("Graduated Colors"), "pop_max"), (Role::RadioButton, Some(Toggled::True), 1));
+    }
+
+    /// Unique Values by an expression has no current field even though its renderer keeps the
+    /// field used before (#5345).
+    #[test]
+    fn primary_symbology_marks_no_field_for_unique_values_by_expression() {
+        use egui::accesskit::{Role, Toggled};
+        let mut app = cities();
+        app.run("layer.symbology", json!({"type": "unique", "field": "name"})).unwrap();
+        app.run("layer.symbology", json!({"type": "unique", "expression": "name || '!'"})).unwrap();
+        let renderer = &app.session.map().layer_by_name("Cities").unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Unique { field, expression: Some(_), .. } if field == "name"));
+        assert_eq!(renderer.field(), None);
+        assert_eq!(primary_symbology_choice(app, Some("Unique Values"), "name"), (Role::RadioButton, Some(Toggled::False), 0));
     }
 
     /// Settings' long Worldview menu uses the ribbon menu's solid scroll bar, and a press on that
