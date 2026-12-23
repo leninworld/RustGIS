@@ -301,6 +301,57 @@ impl RowOrder {
     }
 }
 
+/// The rows behind the table on screen, and those selected in it.
+fn source<'a>(
+    session: &'a rustgis_engine::Session,
+    selections: &'a HashMap<u32, TableSelection>,
+    layer_id: Option<u32>,
+    key: ViewKey,
+) -> Option<(&'a Dataset, &'a [usize])> {
+    match key {
+        ViewKey::Layer(_) => layer_id.and_then(|id| session.map().layer(id)).map(|l| (&l.dataset, l.selection.as_slice())),
+        ViewKey::Table(id) => session.project.table(id).map(|tb| (&tb.dataset, table_rows(selections, tb))),
+    }
+}
+
+/// Says after the Filter rows box how many rows it and Selected only leave (#5414), and with
+/// `reveal` scrolls a narrow toolbar to the count. The rows are the ones `RowOrder` keeps for the
+/// grid, so they aren't filtered twice.
+fn shown_count(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    t: &Tokens,
+    layer_id: Option<u32>,
+    key: ViewKey,
+    filter_box: &egui::Response,
+    reveal: bool,
+) {
+    let state = &mut app.table;
+    if !state.selected_only && state.filter.trim().is_empty() {
+        return;
+    }
+    let Some((ds, selection)) = source(&app.session, &state.table_selection, layer_id, key) else { return };
+    // Read after the toolbar's buttons, which may have deleted rows this frame.
+    let total = ds.features.len();
+    if total == 0 {
+        return;
+    }
+    let shown = RowOrder::displayed(&mut state.row_order, ds, state.sort, &state.filter, state.selected_only.then_some(selection))
+        .map_or(total, <[usize]>::len);
+    let (n, all) = (shown.to_string(), total.to_string());
+    let args = [("n", n.as_str()), ("total", all.as_str())];
+    let note = match total {
+        1 => crate::i18n::fmt("{n} of 1 row shown", &args),
+        _ => crate::i18n::fmt("{n} of {total} rows shown", &args),
+    };
+    let count = ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
+    if reveal {
+        // Both where they fit; the box alone where they don't.
+        let both = filter_box.rect.union(count.rect);
+        ui.scroll_to_rect(if both.width() <= ui.clip_rect().width() { both } else { filter_box.rect }, None);
+    }
+}
+
 /// What `table.statistics` answered for a column of a layer, kept to show.
 struct ColumnStats {
     /// The layer it was run on, by its id and by its instance (a layer that takes a removed one's
@@ -469,6 +520,11 @@ impl TableState {
     pub(crate) fn seed_view_for_tests(&mut self, opened: u64, layer_instance: u64) {
         self.opened = opened;
         self.views.insert(ViewKey::Layer(layer_instance), ColumnView::default());
+    }
+
+    /// Fills the Filter rows box, for a test outside the table's module.
+    pub(crate) fn seed_filter_for_tests(&mut self, text: &str) {
+        self.filter = text.into();
     }
 
     pub(crate) fn has_views_for_tests(&self) -> bool {
@@ -875,6 +931,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         show_all = true;
                     }
                     ui.add_space(10.0);
+                    let was_selected_only = app.table.selected_only;
                     if is_layer {
                         small(
                             ui,
@@ -940,7 +997,12 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         ui.checkbox(&mut app.table.selected_only, egui::RichText::new(tl!("Selected only")).size(11.5));
                         ui.add_space(6.0);
                     }
-                    ui.add(egui::TextEdit::singleline(&mut app.table.filter).hint_text(tl!("Filter rows…")).desired_width(160.0));
+                    let filter_box =
+                        ui.add(egui::TextEdit::singleline(&mut app.table.filter).hint_text(tl!("Filter rows…")).desired_width(160.0));
+                    // Only what the user did to the filter scrolls the toolbar, not a count
+                    // changed by a row clicked or the map moved.
+                    let reveal = filter_box.changed() || (app.table.selected_only && !was_selected_only);
+                    shown_count(app, ui, t, layer_id, key, &filter_box, reveal);
                 });
             });
         });
@@ -948,11 +1010,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // The grid borrows the data source (the toolbar's commands may have changed it) until
     // the frame's commands are resolved to what they need, below.
     let streamed = is_layer && layer_id.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.is_streamed());
-    let source = match key {
-        ViewKey::Layer(_) => layer_id.and_then(|id| app.session.map().layer(id)).map(|l| (&l.dataset, l.selection.as_slice())),
-        ViewKey::Table(id) => app.session.project.table(id).map(|tb| (&tb.dataset, table_rows(&app.table.table_selection, tb))),
-    };
-    let Some((ds, selection)) = source else { return };
+    let Some((ds, selection)) = source(&app.session, &app.table.table_selection, layer_id, key) else { return };
     let rows =
         RowOrder::displayed(&mut app.table.row_order, ds, app.table.sort, &app.table.filter, app.table.selected_only.then_some(selection));
     let row_count = rows.map_or(ds.features.len(), <[usize]>::len);
@@ -1158,18 +1216,19 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     ui.close();
                                 }
                             }
-                            // A layer's fields are deleted from Data › Data Design; a
-                            // table has no other place to delete them.
-                            if !is_layer {
-                                ui.separator();
-                                if ui
-                                    .add_enabled(named, egui::Button::new(tl!("Delete Field")))
-                                    .on_disabled_hover_text(shadowed())
-                                    .clicked()
-                                {
-                                    delete_field = Some(i);
-                                    ui.close();
-                                }
+                            ui.separator();
+                            // A layer read in place refuses the edit, as it does Rename Column.
+                            if ui
+                                .add_enabled(!streamed && named, egui::Button::new(tl!("Delete Field")))
+                                .on_disabled_hover_text(if streamed {
+                                    tl!("Load All Features before deleting a field.")
+                                } else {
+                                    shadowed()
+                                })
+                                .clicked()
+                            {
+                                delete_field = Some(i);
+                                ui.close();
                             }
                         });
                     });
@@ -1278,6 +1337,16 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                 });
             });
     });
+    // Outside the sideways scroll, so it stays in sight under a wide table's column names.
+    if row_count == 0 && !ds.features.is_empty() {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new(tl!("No rows to show")).color(t.text_dim)));
+    }
+    // The panel under the map takes the height of what it holds: kept while rows are left out,
+    // so the toolbar doesn't drop away from under the typing.
+    if app.table.selected_only || !app.table.filter.trim().is_empty() {
+        ui.expand_to_include_y(ui.max_rect().bottom());
+    }
     // The frame's click, then its keys: a cell clicked and a key pressed in one frame act
     // in that order. What they change shows on the next frame.
     if let Some((at, field)) = pressed {
@@ -1672,6 +1741,9 @@ fn fits(text: &str, ty: rustgis_engine::data::FieldType) -> bool {
             T::DateTime => rustgis_engine::data::DateTime::parse(t).is_some(),
         }
 }
+
+#[cfg(test)]
+mod count_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod window_tests;
@@ -3351,6 +3423,117 @@ mod tests {
             }
             assert!(h.state().session.project.tables[0].dataset.field_index("alpha").is_none());
             assert!(h.state().table.sort.is_none(), "the old index would now sort by delta instead of gamma");
+        }
+    }
+
+    /// Delete Field in a layer's column menu deletes from the layer whose table is open, not the
+    /// one selected in Layers, with editing off, in one step to undo.
+    #[test]
+    fn deleting_a_field_from_a_layers_column_menu() {
+        use rustgis_engine::data::{Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let points = |name: &str| {
+            let mut ds = Dataset::new(name, GeometryType::Point, fields(&["alpha", "beta"]));
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![V::Text("a".into()), V::Text("b".into())]);
+            ds
+        };
+        let id = app.session.map_mut().add_dataset(points("Places"));
+        let other = app.session.map_mut().add_dataset(points("Other"));
+        app.session.table_layer = Some(id);
+        app.session.active_layer = Some(other);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let names = |app: &RustGisApp, layer: u32| -> Vec<String> {
+            app.session.map().layer(layer).unwrap().dataset.fields.iter().map(|f| f.name.clone()).collect()
+        };
+        let before = h.state().session.undo_depth();
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("alpha").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Delete Field").click();
+        h.run_steps(4);
+        assert_eq!(names(h.state(), id), ["beta"]);
+        assert_eq!(names(h.state(), other), ["alpha", "beta"]);
+        assert!(h.state().session.notices_since(mark).is_empty(), "nothing used the field, so nothing is said");
+        assert_eq!(h.state().session.undo_depth(), before + 1);
+        assert_eq!(h.state().session.registry.get("edit.deleteField").map(|c| c.location), Some("Attribute Table"));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(names(h.state(), id), ["alpha", "beta"]);
+
+        // A definition query that reads the field: it stays, and the refusal is said.
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().definition_query = Some("alpha = 'a'".into());
+        h.run_steps(2);
+        let before = h.state().session.undo_depth();
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("alpha").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Delete Field").click();
+        h.run_steps(4);
+        assert_eq!(names(h.state(), id), ["alpha", "beta"]);
+        assert_eq!(h.state().session.undo_depth(), before);
+        let said = h.state().session.notices_since(mark);
+        assert!(
+            said.iter().any(|n| n.error && n.text.contains("the definition query (alpha = 'a') uses 'alpha': change or clear it first")),
+            "{:?}",
+            said.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// A layer's Delete Field is greyed, saying why, on a column an earlier one shadows but for
+    /// case and on a layer read in place from its file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layers_delete_field_is_greyed_where_it_cant_delete() {
+        use egui_kittest::kittest::NodeT;
+        use rustgis_engine::data::{Geometry, GeometryType, raster::Crs, source::gpkg};
+        use rustgis_engine::geom::Coord;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.gpkg");
+        let points = |names: &[&str]| {
+            let mut ds = Dataset::new("places", GeometryType::Point, fields(names));
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), names.iter().map(|_| V::Text("a".into())).collect());
+            ds
+        };
+        gpkg::write_in(&points(&["kind"]), &path, Crs::LonLat).unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let twins = app.session.map_mut().add_dataset(points(&["Name", "name"]));
+        let added = app.run("layer.addData", json!({"path": path, "stream": true})).unwrap();
+        let streamed = added["layer"].as_u64().unwrap() as u32;
+        assert!(app.session.map().layer(streamed).unwrap().is_streamed());
+        app.session.table_layer = Some(twins);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        for (layer, column, why) in [
+            (twins, "Name", None),
+            (twins, "name", Some(shadowed())),
+            (streamed, "kind", Some("Load All Features before deleting a field.")),
+        ] {
+            h.state_mut().session.table_layer = Some(layer);
+            h.run_steps(4);
+            h.get_by_label(column).click_secondary();
+            h.run_steps(2);
+            let button = h.get_by_label("Delete Field");
+            assert_eq!(button.accesskit_node().is_disabled(), why.is_some(), "{column}");
+            if let Some(why) = why {
+                button.hover();
+                h.run_steps(4);
+                assert!(h.query_by_label(why).is_some(), "{column}: {why}");
+            }
+            h.key_press(egui::Key::Escape);
+            h.run_steps(2);
+            assert!(h.query_by_label("Delete Field").is_none(), "the menu closed");
         }
     }
 
