@@ -400,6 +400,15 @@ fn a_view_says_unread_numbers_are_numbers() {
     let mut ds = Dataset::new("areas", GeometryType::Point, vec![Field::new("ha", FieldType::Double)]);
     ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![V::Float(1_234_560.0)]);
     rustgis_data::io::write_path(&ds, &shp).unwrap();
+
+    let mut clean = Session::new(Project::default());
+    clean.run("layer.addData", &json!({"path": shp, "stream": true})).unwrap();
+    let clean_mark = clean.notice_mark();
+    clean.map_mut().sync_sources(&rustgis_geom::Extent::new(-1.0, -1.0, 1.0, 1.0), 1000.0, true);
+    clean.notice_landed_rasters();
+    assert!(clean.notices_since(clean_mark).iter().all(|notice| !notice.text.contains("isn't a number")));
+    drop(clean);
+
     let dbf = shp.with_extension("dbf");
     let mut table = std::fs::read(&dbf).unwrap();
     let at = table.windows(7).position(|w| w == b"1234560").unwrap();
@@ -411,12 +420,18 @@ fn a_view_says_unread_numbers_are_numbers() {
     let mark = s.notice_mark();
     s.map_mut().sync_sources(&rustgis_geom::Extent::new(-1.0, -1.0, 1.0, 1.0), 1000.0, true);
     s.notice_landed_rasters();
-    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.as_str()).filter(|n| n.contains("isn't a number")).collect();
+    let said: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|notice| notice.text.contains("isn't a number"))
+        .map(|notice| (notice.text.as_str(), notice.loss()))
+        .collect();
     assert_eq!(
         said,
-        [
-            "areas: some values in its number fields aren't numbers and show as empty (Load All Features counts them all); so far, 1 value isn't a number and was read as empty, in 'ha'"
-        ]
+        [(
+            "areas: some values in its number fields aren't numbers and show as empty (Load All Features counts them all); so far, 1 value isn't a number and was read as empty, in 'ha'",
+            Some(LossCode::DroppedValue),
+        )]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

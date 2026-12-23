@@ -222,7 +222,7 @@ pub struct SourceLayer {
     conversion_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Values a view read couldn't read as their date, yes/no or number field's type
     /// ([`Batch::unread_dates`]), until said by [`SourceLayer::take_unread_dates`]; once said,
-    /// later values of any of those field kinds aren't counted again.
+    /// later values of each field kind aren't counted again after that kind is said.
     /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
     #[serde(skip)]
     unread_dates: Tally,
@@ -230,7 +230,7 @@ pub struct SourceLayer {
     #[serde(skip)]
     rounded_dates: Tally,
     #[serde(skip)]
-    unread_dates_said: bool,
+    unread_kinds_said: UnreadKindsSaid,
     #[serde(skip)]
     rounded_dates_said: bool,
     /// Text values `<Null>` a view read read as null ([`Batch::null_text`]), likewise.
@@ -1365,6 +1365,48 @@ pub(crate) fn another_frame() {
 /// How many windows a [`Tally`] keeps apart.
 const WINDOWS_COUNTED: usize = 64;
 
+/// Which kinds counted in `Batch::unread_dates` this opening has already said.
+#[derive(Clone, Copy, Default)]
+struct UnreadKindsSaid(u8);
+
+impl UnreadKindsSaid {
+    fn bit(kind: rustgis_data::source::UnreadKind) -> u8 {
+        match kind {
+            rustgis_data::source::UnreadKind::Dates => 1,
+            rustgis_data::source::UnreadKind::YesNo => 2,
+            rustgis_data::source::UnreadKind::Numbers => 4,
+        }
+    }
+
+    fn has(self, kind: rustgis_data::source::UnreadKind) -> bool {
+        self.0 & Self::bit(kind) != 0
+    }
+
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    /// The kind of the count at `i`: a count past the fields is taken as dates, as the notice
+    /// takes it.
+    fn kind_at(fields: &[rustgis_data::Field], i: usize) -> rustgis_data::source::UnreadKind {
+        fields.get(i).map_or(rustgis_data::source::UnreadKind::Dates, rustgis_data::source::unread_kind)
+    }
+
+    fn mark(&mut self, fields: &[rustgis_data::Field], counts: &[usize]) {
+        for (i, _) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
+            self.0 |= Self::bit(Self::kind_at(fields, i));
+        }
+    }
+
+    fn clear_said(self, fields: &[rustgis_data::Field], counts: &mut [usize]) {
+        for (i, count) in counts.iter_mut().enumerate() {
+            if self.has(Self::kind_at(fields, i)) {
+                *count = 0;
+            }
+        }
+    }
+}
+
 /// Which read a batch's counts are of ([`SourceLayer::saw_unread_dates`]): its window's
 /// longitude/latitude extent and, for one read in map units, its box there. Two windows in map
 /// units can share a longitude/latitude extent (both read by the view's where the map can't take
@@ -1421,6 +1463,15 @@ impl Tally {
             self.saw(window, &counts);
         }
         rustgis_data::source::add_unread_dates(&mut self.rest, &other.rest);
+    }
+
+    /// Removes counts whose field kind this opening has already said.
+    fn clear_said(&mut self, fields: &[rustgis_data::Field], said: UnreadKindsSaid) {
+        for (_, counts) in &mut self.windows {
+            said.clear_said(fields, counts);
+        }
+        self.windows.retain(|(_, counts)| counts.iter().any(|count| *count > 0));
+        said.clear_said(fields, &mut self.rest);
     }
 
     /// Nothing is pending.
@@ -1578,7 +1629,7 @@ impl SourceLayer {
             conversion_notes_said: _,
             unread_dates: _,
             rounded_dates: _,
-            unread_dates_said: _,
+            unread_kinds_said: _,
             rounded_dates_said: _,
             null_text: _,
             null_text_said: _,
@@ -1638,8 +1689,9 @@ impl SourceLayer {
         self.area_features.as_ref().filter(|key| Weak::ptr_eq(key, &features.allocation_key())).map(|_| self.area_counts)
     }
     /// Keeps what view reads found of values that couldn't be read as their field's type, until
-    /// [`SourceLayer::take_unread_dates`] says it. Once said, later reads aren't counted: they
-    /// read the same features again, and the notice says Load All Features counts them all.
+    /// [`SourceLayer::take_unread_dates`] says it. Once a field kind is said, later values of that
+    /// kind aren't counted: they read the same features again, and the notice says Load All
+    /// Features counts them all. A later read can still introduce another field kind.
     /// Unread values and rounded date-times are counted until their own notices are said, so
     /// saying one doesn't silence the other.
     /// `window` is what the batch was read for ([`WindowKey`]: its extent, and its box in map
@@ -1647,8 +1699,16 @@ impl SourceLayer {
     /// they share twice; the notice says "so far" and Load All Features counts them all.
     pub fn saw_unread_dates(&mut self, window: impl Into<WindowKey>, unread: &[usize], rounded: &[usize]) {
         let window = window.into();
-        if !self.unread_dates_said {
-            self.unread_dates.saw(window, unread);
+        let mut unread = Some(unread.to_vec());
+        // Without the fields the kinds said can't be told apart: count nothing more, as before.
+        if self.unread_kinds_said.any() {
+            match (self.info(), unread.as_mut()) {
+                (Some(info), Some(unread)) => self.unread_kinds_said.clear_said(&info.fields, unread),
+                _ => unread = None,
+            }
+        }
+        if let Some(unread) = unread {
+            self.unread_dates.saw(window, &unread);
         }
         if !self.rounded_dates_said {
             self.rounded_dates.saw(window, rounded);
@@ -1665,7 +1725,9 @@ impl SourceLayer {
         if unread.is_none() && rounded.is_none() {
             return (None, None);
         }
-        self.unread_dates_said |= unread.is_some();
+        if let Some(counts) = &unread {
+            self.unread_kinds_said.mark(&fields, counts);
+        }
         self.rounded_dates_said |= rounded.is_some();
         (
             unread.and_then(|c| {
@@ -3327,7 +3389,7 @@ impl SourceLayer {
         // A new opening may hold other values: what was said of the last one doesn't hold.
         self.unread_dates = Tally::default();
         self.rounded_dates = Tally::default();
-        self.unread_dates_said = false;
+        self.unread_kinds_said = UnreadKindsSaid::default();
         self.rounded_dates_said = false;
         self.null_text = Tally::default();
         self.null_text_said = false;
@@ -3394,7 +3456,7 @@ impl SourceLayer {
             conversion_notes_said: _,
             unread_dates: _,
             rounded_dates: _,
-            unread_dates_said: _,
+            unread_kinds_said: _,
             rounded_dates_said: _,
             null_text: _,
             null_text_said: _,
@@ -3529,9 +3591,15 @@ impl SourceLayer {
             return false;
         }
         let (unread, rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
-        if !self.unread_dates_said {
-            self.unread_dates.take_in(unread);
+        let mut unread = unread;
+        // Without the fields the kinds said can't be told apart: take in nothing more, as before.
+        if self.unread_kinds_said.any() {
+            match self.info() {
+                Some(info) => unread.clear_said(&info.fields, self.unread_kinds_said),
+                None => unread = Tally::default(),
+            }
         }
+        self.unread_dates.take_in(unread);
         if !self.rounded_dates_said {
             self.rounded_dates.take_in(rounded);
         }
@@ -4095,7 +4163,7 @@ impl SourceLayer {
             conversion_notes_said: _,
             unread_dates: _,
             rounded_dates: _,
-            unread_dates_said: _,
+            unread_kinds_said: _,
             rounded_dates_said: _,
             null_text: _,
             null_text_said: _,
@@ -4911,6 +4979,51 @@ mod tests {
             assert_eq!((said.0.is_some(), said.1.is_some()), (!unread_first, unread_first), "unread first: {unread_first}");
             assert_eq!(source.take_unread_dates(), (None, None));
         }
+    }
+
+    /// Each unread field kind is said once: saying dates does not silence numbers found later,
+    /// while another date read in the same opening stays silent.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unread_field_kinds_are_said_independently() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+        let fields = vec![Field::new("at", FieldType::DateTime), Field::new("amount", FieldType::Double)];
+        let mut ds = Dataset::new("values", GeometryType::Point, fields);
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Null, Value::Null]);
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let mut source = super::SourceLayer { file_name: Some("values.fgb".into()), embedded: Some(bytes), ..Default::default() };
+        source.open().unwrap();
+        source.wait_open(std::time::Duration::from_secs(5)).unwrap();
+        assert!(source.is_open(), "{:?}", source.error);
+        let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+
+        source.saw_unread_dates(&window, &[1, 0], &[]);
+        let (dates, rounded) = source.take_unread_dates();
+        let (date_note, date_lead) = dates.unwrap();
+        assert_eq!(date_lead, "some values in its date fields aren't dates and show as empty");
+        assert_eq!(date_note.text, "1 value isn't a date and was read as empty, in 'at'");
+        assert!(rounded.is_none());
+
+        source.saw_unread_dates(&window, &[0, 2], &[]);
+        let (numbers, rounded) = source.take_unread_dates();
+        let (number_note, number_lead) = numbers.unwrap();
+        assert_eq!(number_lead, "some values in its number fields aren't numbers and show as empty");
+        assert_eq!(number_note.text, "2 values aren't numbers and were read as empty, in 'amount'");
+        assert!(rounded.is_none());
+
+        source.saw_unread_dates(&window, &[3, 0], &[]);
+        assert_eq!(source.take_unread_dates(), (None, None));
+
+        // A count past the fields is said as dates, and once said isn't counted again.
+        let mut source =
+            super::SourceLayer { file_name: Some("values.fgb".into()), embedded: source.embedded.clone(), ..Default::default() };
+        source.open().unwrap();
+        source.wait_open(std::time::Duration::from_secs(5)).unwrap();
+        source.saw_unread_dates(&window, &[0, 0, 4], &[]);
+        let (past, _) = source.take_unread_dates();
+        assert_eq!(past.unwrap().1, "some values in its date fields aren't dates and show as empty");
+        source.saw_unread_dates(&window, &[0, 0, 4], &[]);
+        assert_eq!(source.take_unread_dates(), (None, None));
     }
 
     /// A window read again replaces its counts; another window adds to them; a clean re-read
