@@ -7,7 +7,7 @@ use std::io::{Error, ErrorKind, Write};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Crc};
 
-use crate::capped::write_pieces;
+use crate::capped::{Limit, write_pieces};
 
 /// The bytes of a pixel: red, green, blue and alpha, 8 bits each.
 const PIXEL: usize = 4;
@@ -38,12 +38,68 @@ pub fn write_rgba<W: Write + ?Sized>(out: &mut W, width: u32, height: u32, mut r
     for _ in 0..height {
         crate::progress::check().map_err(|e| Error::other(e.to_string()))?;
         row(&mut line);
-        filter(&line, &above, &mut best, &mut tried);
+        filter(&line, &above, &mut best, &mut tried, &[0, 1, 2, 3, 4], false);
         data.write_all(&best)?;
         std::mem::swap(&mut line, &mut above);
     }
     data.finish()?;
     chunk(out, b"IEND", &[])
+}
+
+/// Writes the same PNG bytes as the default `png` encoder used by tiny-skia, asking for one row
+/// at a time and allocating each row and the compressed output fallibly. Unlike [`write_rgba`],
+/// this buffers the compressed image so it can write the single IDAT chunk that encoder writes.
+pub fn write_rgba_compatible<W: Write + ?Sized>(
+    out: &mut W,
+    width: u32,
+    height: u32,
+    mut row: impl FnMut(&mut [u8]),
+) -> std::io::Result<()> {
+    let bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(PIXEL))
+        .filter(|bytes| *bytes > 0 && height > 0)
+        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    out.write_all(b"\x89PNG\r\n\x1a\n")?;
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8..].copy_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(out, b"IHDR", &header)?;
+
+    let (mut line, mut above) = (zeroed(bytes)?, zeroed(bytes)?);
+    let (mut best, mut tried) = (zeroed(bytes)?, zeroed(bytes)?);
+    let compressed_limit = Limit::none();
+    let mut data = ZlibEncoder::new(compressed_limit.buffer(), Compression::default());
+    for _ in 0..height {
+        crate::progress::check().map_err(|e| Error::other(e.to_string()))?;
+        row(&mut line);
+        let kind = filter(&line, &above, &mut best, &mut tried, &[2, 1, 3, 4], true);
+        data.write_all(&[kind])?;
+        data.write_all(&best)?;
+        std::mem::swap(&mut line, &mut above);
+    }
+    let compressed = data.finish()?.into_inner();
+    chunk(out, b"IDAT", &compressed)?;
+    chunk(out, b"IEND", &[])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`zeroed`] fails for this length, as when memory runs out.
+    static FAIL_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// A zeroed byte buffer whose allocation reports OOM instead of aborting.
+fn zeroed(len: usize) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    if FAIL_LEN.get() == Some(len) {
+        return Err(Error::from(ErrorKind::OutOfMemory));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
 }
 
 /// A chunk: its length, its four-letter kind, `data`, and the CRC-32 of the kind and the data.
@@ -74,33 +130,39 @@ impl<W: Write + ?Sized> Write for ImageData<'_, W> {
     }
 }
 
-/// Leaves in `best`, behind its filter's number, the filtered form of `line` (under `above`) that
-/// is likely to compress smallest: the one whose bytes, taken as signed, sum to the least, as the
-/// PNG specification suggests. `tried` is room for the others.
-fn filter(line: &[u8], above: &[u8], best: &mut Vec<u8>, tried: &mut Vec<u8>) {
+/// Leaves in `best`, after any prefix it already has, the filtered form of `line` (under `above`)
+/// that is likely to compress smallest: the one whose bytes, taken as signed, sum to the least,
+/// as the PNG specification suggests. `tried` is room for the others. Returns the filter number.
+fn filter(line: &[u8], above: &[u8], best: &mut Vec<u8>, tried: &mut Vec<u8>, kinds: &[u8], later_ties: bool) -> u8 {
     let mut least = u64::MAX;
-    for kind in 0..5 {
-        if let Some((number, filtered)) = tried.split_first_mut() {
-            *number = kind;
-            match kind {
-                0 => predicted(line, above, filtered, |_, _, _| 0),
-                1 => predicted(line, above, filtered, |left, _, _| left),
-                2 => predicted(line, above, filtered, |_, up, _| up),
-                // The mean of the two, rounded down, without their sum.
-                3 => predicted(line, above, filtered, |left, up, _| (left & up) + ((left ^ up) >> 1)),
-                _ => predicted(line, above, filtered, paeth),
-            }
-            // In pieces whose sums fit 32 bits, which add faster.
-            let sum = filtered
-                .chunks(1 << 16)
-                .map(|piece| u64::from(piece.iter().map(|b| u32::from((*b).min(b.wrapping_neg()))).sum::<u32>()))
-                .sum();
-            if sum < least {
-                least = sum;
-                std::mem::swap(best, tried);
+    let mut chosen = 0;
+    let prefix = tried.len().saturating_sub(line.len());
+    for &kind in kinds {
+        let Some(filtered) = tried.get_mut(prefix..) else { continue };
+        match kind {
+            0 => predicted(line, above, filtered, |_, _, _| 0),
+            1 => predicted(line, above, filtered, |left, _, _| left),
+            2 => predicted(line, above, filtered, |_, up, _| up),
+            // The mean of the two, rounded down, without their sum.
+            3 => predicted(line, above, filtered, |left, up, _| (left & up) + ((left ^ up) >> 1)),
+            _ => predicted(line, above, filtered, paeth),
+        }
+        // In pieces whose sums fit 32 bits, which add faster.
+        let sum =
+            filtered.chunks(1 << 16).map(|piece| u64::from(piece.iter().map(|b| u32::from((*b).min(b.wrapping_neg()))).sum::<u32>())).sum();
+        if sum < least || later_ties && sum == least {
+            least = sum;
+            chosen = kind;
+            std::mem::swap(best, tried);
+            if later_ties && sum == 0 {
+                break;
             }
         }
     }
+    if let Some(number) = best.get_mut(..prefix).and_then(|p| p.first_mut()) {
+        *number = chosen;
+    }
+    chosen
 }
 
 /// Writes to `out` each byte of `line` less what `predict` makes of the bytes a pixel to its left,
@@ -136,6 +198,25 @@ fn paeth(left: u8, up: u8, corner: u8) -> u8 {
 mod tests {
     use super::*;
     use crate::capped::Limit;
+
+    #[test]
+    fn an_impossible_row_buffer_reports_out_of_memory() {
+        let error = zeroed(usize::MAX).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::OutOfMemory);
+    }
+
+    /// The compatible writer's row buffers are reserved without aborting: one that can't be
+    /// allocated ends the PNG with an error.
+    #[test]
+    fn a_compatible_png_whose_row_buffer_cannot_be_allocated_is_an_error() {
+        FAIL_LEN.set(Some(7 * PIXEL));
+        let mut out = Vec::new();
+        let result = write_rgba_compatible(&mut out, 7, 3, |line| line.fill(9));
+        FAIL_LEN.set(None);
+        assert_eq!(result.map_err(|e| e.kind()), Err(ErrorKind::OutOfMemory));
+        let mut out = Vec::new();
+        assert!(write_rgba_compatible(&mut out, 7, 3, |line| line.fill(9)).is_ok());
+    }
 
     /// A picture past its limit is refused as its file passes it, the rows after that never asked
     /// for.

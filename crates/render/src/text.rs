@@ -1046,8 +1046,15 @@ fn draw_turned(pm: &mut Canvas, l: &PlacedLabel, angle: f32, ppp: f32, ink: Ink)
         pm.with_transform(t, |c| draw_upright(c, &upright, ppp, ink));
         return;
     }
-    let Some(mut pic) = Canvas::new(pw.max(1.0) as u32, ph.max(1.0) as u32) else { return };
+    let Some(mut pic) = Canvas::try_new(pw.max(1.0) as u32, ph.max(1.0) as u32) else {
+        pm.mark_allocation_failed();
+        return;
+    };
     draw_upright(&mut pic, &upright, ppp, ink);
+    if pic.allocation_failed() {
+        pm.mark_allocation_failed();
+        return;
+    }
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
     pm.draw_pixmap(0, 0, pic.pixmap().as_ref(), &paint, t, None);
 }
@@ -1710,12 +1717,21 @@ fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, 
     let (x0, y0) = ((x0 - pad).max(-pad).floor(), (y0 - pad).max(-pad).floor());
     let (x1, y1) = ((x1 + pad).min(pw + pad).ceil(), (y1 + pad).min(ph + pad).ceil());
     // (None at all for a halo no wider than nothing.)
-    if let Some(mut mask) = (r > 0.0 && x1 > x0 && y1 > y0).then(|| Canvas::new((x1 - x0) as u32, (y1 - y0) as u32)).flatten() {
-        draw(&mut mask, (-x0, -y0));
-        let (w, cover) = (mask.width() as usize, spread(mask.pixmap(), r));
-        for (i, c) in cover.into_iter().enumerate() {
-            blend_on(pm, x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, color, c);
-        }
+    if !(r > 0.0 && x1 > x0 && y1 > y0) {
+        return;
+    }
+    let Some(mut mask) = Canvas::try_new((x1 - x0) as u32, (y1 - y0) as u32) else {
+        pm.mark_allocation_failed();
+        return;
+    };
+    draw(&mut mask, (-x0, -y0));
+    if mask.allocation_failed() {
+        pm.mark_allocation_failed();
+        return;
+    }
+    let (w, cover) = (mask.width() as usize, spread(mask.pixmap(), r));
+    for (i, c) in cover.into_iter().enumerate() {
+        blend_on(pm, x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, color, c);
     }
 }
 
@@ -1762,6 +1778,33 @@ fn keep_halo(pm: &mut Canvas, r: f32, color: Rgba, draw: impl FnOnce(&mut Canvas
 #[cfg(test)]
 mod spread_tests {
     use super::*;
+
+    #[test]
+    fn turned_label_allocation_failure_marks_its_canvas_incomplete() {
+        let mut label = crate::tests::label("Turned", 50.0, None, 0.0);
+        (label.y, label.size) = (50.0, 14.0);
+        let ppp = 1.0;
+        let (w, h) = (label_width(&label), block_height(&label.text, label.size).max(line_pitch(label.size)));
+        let pad = 4.0
+            + label.size * 0.5
+            + drawn_halo_reach(&label).min(MAX_HALO_PX / ppp)
+            + background_reach(&label).into_iter().fold(0.0, f32::max);
+        let side = (((w + 2.0 * pad) * ppp).ceil() as u32, ((h + 2.0 * pad) * ppp).ceil() as u32);
+        let mut canvas = Canvas::new(120, 100).unwrap();
+        crate::canvas::FAIL_SIDE.set(Some(side));
+        draw_turned(&mut canvas, &label, 0.4, ppp, Ink::Both);
+        crate::canvas::FAIL_SIDE.set(None);
+        assert!(canvas.allocation_failed());
+    }
+
+    #[test]
+    fn halo_mask_allocation_failure_marks_its_canvas_incomplete() {
+        let mut canvas = Canvas::new(100, 100).unwrap();
+        crate::canvas::FAIL_SIDE.set(Some((26, 26)));
+        spread_halo(&mut canvas, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
+        crate::canvas::FAIL_SIDE.set(None);
+        assert!(canvas.allocation_failed());
+    }
 
     /// A mask with letter-like strokes: solid and partly covered pixels, and empty rows and columns.
     fn mask(w: u32, h: u32) -> Pixmap {

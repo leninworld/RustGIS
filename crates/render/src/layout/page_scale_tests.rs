@@ -69,6 +69,24 @@ fn a_page_allocation_failure_is_an_error() {
 }
 
 #[test]
+fn a_map_frame_allocation_failure_is_a_page_error() {
+    let mut map = Map::new("Map");
+    let mut layout = Layout::new("Page", 40.0, 40.0);
+    let frame = serde_json::from_value(serde_json::json!({"MapFrame": {
+        "map": "Map", "center": {"x": 0, "y": 0}, "scale": 1_000_000
+    }}))
+    .unwrap();
+    layout.add("Frame", (10.0, 10.0, 20.0, 20.0), frame);
+    let side = (20.0 * PT_PER_MM).round() as u32;
+    crate::canvas::FAIL_SIDE.set(Some((side, side)));
+    let raster = render(&layout, std::slice::from_mut(&mut map), 96.0, &PageInfo::default());
+    let vector = render_drawing(&layout, std::slice::from_mut(&mut map), 96.0, &PageInfo::default());
+    crate::canvas::FAIL_SIDE.set(None);
+    assert_eq!(raster.err().as_deref(), Some("the page is too large to draw"));
+    assert_eq!(vector.err().as_deref(), Some("the page is too large to draw"));
+}
+
+#[test]
 fn a_page_past_the_side_limit_says_the_dpi_it_is_drawn_at() {
     let layout = Layout::new("Strip", 5000.0, 20.0);
     let (w, h, _) = page_geometry(&layout, 150.0);
