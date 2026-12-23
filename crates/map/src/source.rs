@@ -1873,6 +1873,9 @@ impl SourceLayer {
             self.opening_notes.clone_from(&live.opening_notes);
             self.opening_notes_said.clone_from(&live.opening_notes_said);
             self.unread_kinds_said = live.unread_kinds_said;
+            if let Some(fields) = self.info().map(|info| info.fields.clone()) {
+                self.unread_dates.clear_said(&fields, self.unread_kinds_said);
+            }
         }
     }
 
@@ -5079,14 +5082,22 @@ mod tests {
         live.open().unwrap();
         live.wait_open(std::time::Duration::from_secs(5)).unwrap();
         let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
-        live.saw_unread_dates(&window, &[1, 0], &[]);
-        assert!(live.take_unread_dates().0.is_some());
+        // The snapshot has both dates and numbers waiting. The live layer re-reads the same
+        // window with only numbers before saying them, so dates remain unsaid for this opening.
+        live.saw_unread_dates(&window, &[1, 2], &[]);
         let snapshot = live.clone();
         live.saw_unread_dates(&window, &[0, 2], &[]);
-        assert!(live.take_unread_dates().0.is_some());
+        let (numbers, rounded) = live.take_unread_dates();
+        assert_eq!(numbers.unwrap().1, "some values in its number fields aren't numbers and show as empty");
+        assert!(rounded.is_none());
 
         let mut restored = snapshot.clone();
         restored.keep_read_notes(&live);
+        let (dates, rounded) = restored.take_unread_dates();
+        let (date_note, date_lead) = dates.unwrap();
+        assert_eq!(date_lead, "some values in its date fields aren't dates and show as empty");
+        assert_eq!(date_note.text, "1 value isn't a date and was read as empty, in 'at'");
+        assert!(rounded.is_none());
         restored.saw_unread_dates(&window, &[0, 2], &[]);
         assert_eq!(restored.take_unread_dates(), (None, None), "numbers were said by the live layer");
     }
