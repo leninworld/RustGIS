@@ -16685,6 +16685,59 @@ mod tests {
         }
     }
 
+    /// A single-field parameter is a field name or null, never a silently ignored value (#5570).
+    #[test]
+    fn single_field_parameter_types_are_checked() {
+        let cases = [
+            ("dissolve", "field", "Dissolve Field", false, serde_json::json!({"input": "polys"})),
+            (
+                "serviceArea",
+                "costField",
+                "Cost Field",
+                false,
+                serde_json::json!({"network": "roads", "facilities": "stops", "breaks": "1"}),
+            ),
+            (
+                "odCostMatrix",
+                "costField",
+                "Cost Field",
+                false,
+                serde_json::json!({"network": "roads", "origins": "from", "destinations": "to"}),
+            ),
+            ("xyTableToPoint", "x", "X Field", true, serde_json::json!({"input": "places", "y": "lat"})),
+        ];
+        for (tool, parameter, label, required, mut params) in cases {
+            let spec = crate::tool(tool).unwrap();
+            for bad in [serde_json::json!(5), serde_json::json!(true)] {
+                params[parameter] = bad.clone();
+                params["unread"] = serde_json::json!(1);
+                assert_eq!(
+                    crate::resolve_params(spec, &params).unwrap_err(),
+                    format!(
+                        "[error.invalid-parameter] {}: '{label}' must be a field name (not {bad}) (given 'unread', which {} doesn't read)",
+                        spec.name, spec.name
+                    ),
+                    "{tool}.{parameter}"
+                );
+            }
+            params.as_object_mut().unwrap().remove("unread");
+            params[parameter] = serde_json::json!("field");
+            assert_eq!(crate::resolve_params(spec, &params).unwrap()[parameter], "field", "{tool}.{parameter}");
+            for empty in [serde_json::Value::Null, serde_json::json!("")] {
+                params[parameter] = empty.clone();
+                if required {
+                    assert_eq!(
+                        crate::resolve_params(spec, &params).unwrap_err(),
+                        format!("[error.missing-parameter] {}: '{label}' is required", spec.name),
+                        "{tool}.{parameter} {empty}"
+                    );
+                } else {
+                    assert_eq!(crate::resolve_params(spec, &params).unwrap()[parameter], empty, "{tool}.{parameter}");
+                }
+            }
+        }
+    }
+
     /// A tool's where clause is an expression, for the Script to complete as one; no other
     /// parameter is.
     #[test]
