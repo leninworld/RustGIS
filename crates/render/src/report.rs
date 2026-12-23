@@ -322,8 +322,8 @@ pub fn paginate(doc: &Doc) -> Vec<Page> {
     pages
 }
 
-/// Largest page drawn, in pixels (less in the browser): bigger pages are drawn at a lower dpi.
-const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 100_000_000.0 };
+// Largest page drawn, in pixels (shared with layout exports; less in the browser).
+use crate::layout::MAX_PIXELS;
 
 /// Draws page `n` (0-based) at `dpi`, returning it and its size in millimetres. `layouts` and
 /// `maps` are the project's, for layout pages.
@@ -417,9 +417,13 @@ fn flow_scale(doc: &Doc, dpi: f64) -> f64 {
 fn flow_pixels(doc: &Doc, dpi: f64, k: f64) -> (u32, u32) {
     let (wmm, hmm) = flow_size(doc);
     let asked = dpi / 25.4;
-    // Floor when lowered so integer dimensions cannot put a capped page back over MAX_PIXELS.
-    let pixels = |mm: f64| if k < asked { (mm * k).floor() } else { (mm * k).round() }.max(1.0) as u32;
-    (pixels(wmm), pixels(hmm))
+    let floor = |mm: f64| (mm * k).floor().max(1.0) as u32;
+    if k < asked {
+        return (floor(wmm), floor(hmm));
+    }
+    // Keep normal rounding at the requested scale only while the rounded integer area fits.
+    let (rw, rh) = ((wmm * k).round().max(1.0) as u32, (hmm * k).round().max(1.0) as u32);
+    if f64::from(rw) * f64::from(rh) <= MAX_PIXELS { (rw, rh) } else { (floor(wmm), floor(hmm)) }
 }
 
 /// Flowing page `n` on a canvas `dpi` dots an inch (recording when `record`), and its size in
@@ -826,5 +830,39 @@ mod tests {
         let small = Doc { title: "Small".into(), width: 100.0, height: 100.0, blocks: Vec::new() };
         let small_k = flow_scale(&small, 96.0);
         assert_eq!(flow_pixels(&small, 96.0, small_k), (378, 378));
+
+        // Requested-scale rounding that would cross MAX_PIXELS falls back to floored dimensions:
+        // (N + 0.5) * (N - 0.5) = MAX_PIXELS - 0.25, while round(N + 0.5) * round(N - 0.5) = MAX_PIXELS + N.
+        let side = MAX_PIXELS.sqrt();
+        let edge = Doc { title: "Edge".into(), width: (side + 0.5) / 10.0, height: (side - 0.5) / 10.0, blocks: Vec::new() };
+        let edge_k = flow_scale(&edge, 254.0);
+        assert_eq!(edge_k, 10.0);
+        let (ew, eh) = flow_pixels(&edge, 254.0, edge_k);
+        assert!(f64::from(ew) * f64::from(eh) <= MAX_PIXELS, "{ew} × {eh}");
+        assert_eq!((ew, eh), (side as u32, (side - 1.0) as u32));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rect = Doc { title: "RectEdge".into(), width: 500.05, height: 1999.8, blocks: Vec::new() };
+            let rect_k = flow_scale(&rect, 254.0);
+            assert_eq!(rect_k, 10.0);
+            let (rw, rh) = flow_pixels(&rect, 254.0, rect_k);
+            assert!(f64::from(rw) * f64::from(rh) <= MAX_PIXELS, "{rw} × {rh}");
+            assert_eq!((rw, rh), (5000, 19998));
+        }
+    }
+
+    #[test]
+    fn flow_page_allocation_failure_is_an_error() {
+        let d = Doc { title: "Fail".into(), width: 20.0, height: 20.0, blocks: Vec::new() };
+        let pages = paginate(&d);
+        let k = flow_scale(&d, 96.0);
+        let (pw, ph) = flow_pixels(&d, 96.0, k);
+        crate::canvas::FAIL_SIDE.set(Some((pw, ph)));
+        let raster = draw_page(&d, &pages, 0, 96.0, &[], &mut []);
+        let vector = pdf_page(&d, &pages, 0, 96.0, &[], &mut []);
+        crate::canvas::FAIL_SIDE.set(None);
+        assert_eq!(raster.err().as_deref(), Some("the page is too large to draw"));
+        assert_eq!(vector.err().as_deref(), Some("the page is too large to draw"));
     }
 }

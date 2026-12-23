@@ -56,18 +56,33 @@ struct Recording {
 
 #[cfg(test)]
 thread_local! {
-    /// Test hook: [`Canvas::new`] fails for this size, as when memory runs out.
+    /// Test hook: [`Canvas::new`] and [`Canvas::recording`] fail for this size, as when memory
+    /// runs out.
     pub(crate) static FAIL_SIDE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
+/// A transparent `width` × `height` pixmap, reserved without aborting; `None` when tiny-skia
+/// cannot hold that size or the allocation fails.
+pub(crate) fn try_alloc_pixmap(width: u32, height: u32) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    // Match tiny-skia's row-byte limit before reserving so invalid widths never allocate.
+    i32::try_from(width).ok()?.checked_mul(4)?;
+    let n = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n, 0);
+    Pixmap::from_vec(data, size)
+}
+
 impl Canvas {
-    /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold.
+    /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold or
+    /// when the pixel buffer can't be allocated.
     pub fn new(width: u32, height: u32) -> Option<Canvas> {
         #[cfg(test)]
         if FAIL_SIDE.get() == Some((width, height)) {
             return None;
         }
-        Pixmap::new(width, height).map(Canvas::from_pixmap)
+        try_alloc_pixmap(width, height).map(Canvas::from_pixmap)
     }
 
     /// A canvas drawing onto `pm`, keeping what it has.
@@ -120,9 +135,14 @@ impl Canvas {
         Pixmap::from_vec(data, size).map(Canvas::from_pixmap)
     }
 
-    /// A canvas `width` × `height` pixels that records (see the module).
+    /// A canvas `width` × `height` pixels that records (see the module); `None` for a size
+    /// tiny-skia can't hold or when the pixel buffer can't be allocated.
     pub fn recording(width: u32, height: u32) -> Option<Canvas> {
-        Pixmap::new(width, height).map(Canvas::recording_on)
+        #[cfg(test)]
+        if FAIL_SIDE.get() == Some((width, height)) {
+            return None;
+        }
+        try_alloc_pixmap(width, height).map(Canvas::recording_on)
     }
 
     /// A canvas that records, the size of `pm`, which it draws onto before placing (see the
@@ -912,5 +932,13 @@ mod tests {
         crate::text::draw(&mut c, &crate::PlacedLabel { halo_width: Some(0.0), ..label }, 1.0);
         let (_, _, items) = c.into_drawing().unwrap().finish();
         assert!(matches!(items.as_slice(), [Item::Glyphs(_)]));
+    }
+
+    #[test]
+    fn impossible_canvas_allocation_returns_none_without_aborting() {
+        // 500M × 500M × 4 bytes = 1e18 < isize::MAX on 64-bit, within tiny-skia's width limit
+        // (i32::MAX / 4 = 536,870,911), so this reaches Vec::try_reserve_exact and fails cleanly.
+        assert!(Canvas::new(500_000_000, 500_000_000).is_none());
+        assert!(Canvas::recording(500_000_000, 500_000_000).is_none());
     }
 }

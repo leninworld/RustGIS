@@ -61,9 +61,11 @@ fn a_page_allocation_failure_is_an_error() {
     let layout = Layout::new("Page", 20.0, 20.0);
     let (width, height, _) = page_geometry(&layout, 96.0);
     crate::canvas::FAIL_SIDE.set(Some((width, height)));
-    let result = render(&layout, &mut [], 96.0, &PageInfo::default());
+    let raster = render(&layout, &mut [], 96.0, &PageInfo::default());
+    let vector = render_drawing(&layout, &mut [], 96.0, &PageInfo::default());
     crate::canvas::FAIL_SIDE.set(None);
-    assert_eq!(result.err().as_deref(), Some("the page is too large to draw"));
+    assert_eq!(raster.err().as_deref(), Some("the page is too large to draw"));
+    assert_eq!(vector.err().as_deref(), Some("the page is too large to draw"));
 }
 
 #[test]
