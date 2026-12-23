@@ -924,15 +924,10 @@ fn draw_page(
                 };
                 let mut failed_source = None;
                 let mut cut_here = false;
-                let drawn = match frame_canvas(
-                    map,
-                    &view,
-                    pm.is_recording(),
-                    (&mut pending.frames, &mut cut_here),
-                    over,
-                    &mut failed_source,
-                    env,
-                ) {
+                let (drawn, alloc_failed) = crate::canvas::with_alloc_failure(|| {
+                    frame_canvas(map, &view, pm.is_recording(), (&mut pending.frames, &mut cut_here), over, &mut failed_source, env)
+                });
+                let drawn = match drawn {
                     Ok(drawn) => drawn,
                     Err(why) => {
                         *source_error = Some(why);
@@ -942,6 +937,10 @@ fn draw_page(
                 let Some(mut frame_pm) = drawn else {
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
+                        return None;
+                    }
+                    if alloc_failed {
+                        *source_error = Some("the page is too large to draw".to_string());
                         return None;
                     }
                     // Preserve upstream's best-effort page export for ordinary maps.

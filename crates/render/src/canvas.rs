@@ -39,6 +39,8 @@ struct Recording {
     drawing: Drawing,
     /// The pixmap holds what was drawn on the pixels since it was last placed.
     dirty: bool,
+    /// A picture or child recording failed to allocate, so this drawing is incomplete.
+    alloc_failed: bool,
     /// Applied to what is kept ([`Canvas::with_transform`]).
     ts: Transform,
     /// A layer is open ([`Canvas::layer`]).
@@ -54,10 +56,24 @@ struct Recording {
     past: Pad,
 }
 
+thread_local! {
+    /// Whether a canvas pixel allocation failed on this thread inside [`with_alloc_failure`].
+    static ALLOC_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` and reports whether a canvas pixel allocation failed during the call.
+pub(crate) fn with_alloc_failure<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let prev = ALLOC_FAILED.replace(false);
+    let out = f();
+    let failed = ALLOC_FAILED.get();
+    ALLOC_FAILED.set(prev || failed);
+    (out, failed)
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Test hook: [`Canvas::new`] and [`Canvas::recording`] fail for this size, as when memory
-    /// runs out.
+    /// Test hook: [`Canvas::new`], [`Canvas::recording`] and [`Canvas::keep_picture`] fail for
+    /// this size, as when memory runs out.
     pub(crate) static FAIL_SIDE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -74,15 +90,28 @@ pub(crate) fn try_alloc_pixmap(width: u32, height: u32) -> Option<Pixmap> {
     Pixmap::from_vec(data, size)
 }
 
+/// Allocates a canvas pixmap fallibly and records non-empty allocation failures for
+/// [`with_alloc_failure`].
+fn try_canvas_pixmap(width: u32, height: u32) -> Option<Pixmap> {
+    #[cfg(test)]
+    if FAIL_SIDE.get() == Some((width, height)) {
+        if width > 0 && height > 0 {
+            ALLOC_FAILED.set(true);
+        }
+        return None;
+    }
+    let pm = try_alloc_pixmap(width, height);
+    if pm.is_none() && width > 0 && height > 0 {
+        ALLOC_FAILED.set(true);
+    }
+    pm
+}
+
 impl Canvas {
     /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold or
     /// when the pixel buffer can't be allocated.
     pub fn new(width: u32, height: u32) -> Option<Canvas> {
-        #[cfg(test)]
-        if FAIL_SIDE.get() == Some((width, height)) {
-            return None;
-        }
-        try_alloc_pixmap(width, height).map(Canvas::from_pixmap)
+        try_canvas_pixmap(width, height).map(Canvas::from_pixmap)
     }
 
     /// A canvas drawing onto `pm`, keeping what it has.
@@ -138,11 +167,7 @@ impl Canvas {
     /// A canvas `width` × `height` pixels that records (see the module); `None` for a size
     /// tiny-skia can't hold or when the pixel buffer can't be allocated.
     pub fn recording(width: u32, height: u32) -> Option<Canvas> {
-        #[cfg(test)]
-        if FAIL_SIDE.get() == Some((width, height)) {
-            return None;
-        }
-        try_alloc_pixmap(width, height).map(Canvas::recording_on)
+        try_canvas_pixmap(width, height).map(Canvas::recording_on)
     }
 
     /// A canvas that records, the size of `pm`, which it draws onto before placing (see the
@@ -154,6 +179,7 @@ impl Canvas {
             rec: Some(Box::new(Recording {
                 drawing,
                 dirty: false,
+                alloc_failed: false,
                 ts: Transform::identity(),
                 layer: false,
                 halo: None,
@@ -254,10 +280,11 @@ impl Canvas {
         op.apply(&mut self.pixels().as_mut(), 0);
     }
 
-    /// What a recording canvas kept, everything drawn placed; `None` if it doesn't record.
+    /// What a recording canvas kept, everything drawn placed; `None` if it doesn't record or if a
+    /// recorded picture failed to allocate.
     pub fn into_drawing(mut self) -> Option<Drawing> {
         self.flush();
-        self.rec.map(|r| r.drawing)
+        self.rec.filter(|r| !r.alloc_failed).map(|r| r.drawing)
     }
 
     /// What a recording canvas kept, drawn back onto its own pixels (empty once placed) for `f`
@@ -603,7 +630,12 @@ impl Canvas {
             self.pixels().draw_pixmap(0, 0, child.pm.as_ref(), &paint, at, mask.as_ref());
             return;
         }
-        let Some(drawing) = child.into_drawing() else { return };
+        let Some(drawing) = child.into_drawing() else {
+            if let Some(r) = &mut self.rec {
+                r.alloc_failed = true;
+            }
+            return;
+        };
         self.keep(|r| {
             let clip = clip.map(|c| Clip { transform: r.ts.pre_concat(c.transform), ..c });
             r.drawing.place(drawing, r.ts.pre_concat(transform), opacity, blend, clip);
@@ -636,7 +668,12 @@ impl Canvas {
         if !(x0.is_finite() && y0.is_finite() && x1 > x0 && y1 > y0) {
             return;
         }
-        let Some(mut pic) = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32) else { return };
+        let Some(mut pic) = try_canvas_pixmap((x1 - x0) as u32, (y1 - y0) as u32) else {
+            if let Some(r) = &mut self.rec {
+                r.alloc_failed = true;
+            }
+            return;
+        };
         draw(&mut pic, Transform::from_translate(-x0, -y0));
         self.keep(|r| match clip {
             Some(c) => {
@@ -940,5 +977,39 @@ mod tests {
         // (i32::MAX / 4 = 536,870,911), so this reaches Vec::try_reserve_exact and fails cleanly.
         assert!(Canvas::new(500_000_000, 500_000_000).is_none());
         assert!(Canvas::recording(500_000_000, 500_000_000).is_none());
+    }
+
+    #[test]
+    fn keep_picture_allocation_failure_marks_recording_incomplete() {
+        let mut pb = PathBuilder::new();
+        pb.push_rect(Rect::from_xywh(0.0, 0.0, 20.0, 15.0).unwrap());
+        let path = pb.finish().unwrap();
+        let shader = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(0.0, 0.0),
+            tiny_skia::Point::from_xy(20.0, 0.0),
+            vec![
+                tiny_skia::GradientStop::new(0.0, Color::from_rgba8(20, 40, 80, 255)),
+                tiny_skia::GradientStop::new(1.0, Color::from_rgba8(200, 180, 60, 255)),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .unwrap();
+        let paint = Paint { shader, ..Paint::default() };
+
+        let mut direct = Canvas::recording(40, 30).unwrap();
+        FAIL_SIDE.set(Some((20, 15)));
+        direct.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        FAIL_SIDE.set(None);
+        assert!(direct.into_drawing().is_none());
+
+        // Failure on a child recording propagates when placed onto a parent recording.
+        let mut parent = Canvas::recording(40, 30).unwrap();
+        let mut child = Canvas::recording(40, 30).unwrap();
+        FAIL_SIDE.set(Some((20, 15)));
+        child.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        FAIL_SIDE.set(None);
+        parent.place(child, Transform::identity(), 1.0, Blend::Normal, None);
+        assert!(parent.into_drawing().is_none());
     }
 }

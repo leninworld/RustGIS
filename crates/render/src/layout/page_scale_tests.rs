@@ -69,6 +69,45 @@ fn a_page_allocation_failure_is_an_error() {
 }
 
 #[test]
+fn a_map_frame_allocation_failure_is_an_error() {
+    let map = Map::new("Main");
+    let mut layout = Layout::new("Page", 100.0, 80.0);
+    layout.add(
+        "Map",
+        (10.0, 10.0, 50.0, 40.0),
+        ElementKind::MapFrame {
+            map: "Main".into(),
+            center: rustgis_geom::Coord::new(0.0, 0.0),
+            scale: 1_000_000.0,
+            shape: FrameShape::Rectangle,
+            grid: None,
+            grids: Vec::new(),
+            sections: Vec::new(),
+            extent_of: None,
+            extent_color: rustgis_map::layout::INDICATOR_COLOR,
+            extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
+            more_extents: Vec::new(),
+            extent_numbers: false,
+            hide_graticule: false,
+            border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+            border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
+            bearing: 0.0,
+            pitch: 0.0,
+        },
+    );
+    let frame_w = (50.0 * PT_PER_MM).round() as u32;
+    let frame_h = (40.0 * PT_PER_MM).round() as u32;
+    let mut maps = [map];
+    crate::canvas::FAIL_SIDE.set(Some((frame_w, frame_h)));
+    let raster = render(&layout, &mut maps, 96.0, &PageInfo::default());
+    let vector = render_drawing(&layout, &mut maps, 96.0, &PageInfo::default());
+    crate::canvas::FAIL_SIDE.set(None);
+    assert_eq!(raster.err().as_deref(), Some("the page is too large to draw"));
+    assert_eq!(vector.err().as_deref(), Some("the page is too large to draw"));
+}
+
+#[test]
 fn a_page_past_the_side_limit_says_the_dpi_it_is_drawn_at() {
     let layout = Layout::new("Strip", 5000.0, 20.0);
     let (w, h, _) = page_geometry(&layout, 150.0);

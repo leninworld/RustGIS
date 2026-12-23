@@ -7,6 +7,7 @@ use rustgis_map::report::{Block, Doc};
 use rustgis_map::{Map, Rgba};
 use tiny_skia::{Pixmap, PixmapPaint, Rect, Transform};
 
+use crate::layout::MAX_PIXELS;
 use crate::{paint, text};
 
 /// Page margins and the footer band, in millimetres.
@@ -321,9 +322,6 @@ pub fn paginate(doc: &Doc) -> Vec<Page> {
     }
     pages
 }
-
-// Largest page drawn, in pixels (shared with layout exports; less in the browser).
-use crate::layout::MAX_PIXELS;
 
 /// Draws page `n` (0-based) at `dpi`, returning it and its size in millimetres. `layouts` and
 /// `maps` are the project's, for layout pages.
