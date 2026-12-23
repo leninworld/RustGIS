@@ -54,8 +54,10 @@ a table's selection or definition query yet.
 Click a column header to sort by it (a second click reverses the order, a third unsorts), click a row to select it (++ctrl++ or
 ++shift++ toggles it without clearing the other rows), and double-click a cell to change its value. **Selected only**
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
-ignoring letter case. The toolbar opens Select By Attributes and zooms to, switches, clears or
-deletes the selection, adds or calculates a field, and calculates geometry attributes.
+ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
+how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
+the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
+the selection, adds or calculates a field, and calculates geometry attributes.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -170,6 +172,15 @@ The dialog offers **M/D/YYYY h:MM:SS AM/PM** for text such as `6/23/2021 5:00:00
 ```json
 {"layer":"Permits","field":"issued","type":"datetime","format":"%-m/%-d/%Y %I:%M:%S %p"}
 ```
+
+To run a conversion from **Analyze › Script**, paste a complete command line such as:
+
+```text
+edit.convertField {"layer":"Permits","field":"issued","type":"date","format":"%-m/%-d/%Y"}
+```
+
+Put `"table"` in place of `"layer"` for a standalone table. The pattern `%-m/%-d/%Y`
+reads month first; use `%-d/%-m/%Y` for day first.
 
 `%y` requires `pivotYear`, the first year of a 100-year window (1 to 9900). For example,
 `"format":"%d/%m/%y","pivotYear":1926` maps `26` to 1926 and `25` to 2025. The dialog's
@@ -2743,8 +2754,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
-  any other warps it into a new layer "<layer> georeferenced" and keeps the source, so each Apply
-  starts from the points' own pixels). **Check Fit** shows the RMSE and each point's residual and
+  any other warps it). Applying on a scan laid over the view (a picture with no place of its own, from a
+  file on this computer or held in the project) fits that layer itself (`keepSource`): the layer keeps its
+  file and the fit, each Apply starts again from the file's own pixels, the project saves the file's
+  reference and the points (not the warped pixels, which are made again on open), and Undo restores the
+  unfitted scan. Other layers get a new layer "<layer> georeferenced", as before. A fitted scan is
+  not picked with the mouse (its pixels are the warp's): type its points in the table. If its file is
+  missing on open the layer opens with a notice and no pixels; Repair Data Source relinks it, keeping the fit.
+  **Check Fit** shows the RMSE and each point's residual and
   leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
   error of every transformation, the recommended one starred, with why one can't be fitted under the
   table. A warp, Check Fit and Compare All run on a thread of their own with progress and Cancel; a
