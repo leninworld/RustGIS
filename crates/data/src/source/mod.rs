@@ -545,11 +545,17 @@ pub fn unread_kind(field: &crate::Field) -> UnreadKind {
     }
 }
 
+/// How the count at `i` in [`Batch::unread_dates`] is classified. A count past the fields is a
+/// date count, as notices have historically treated it.
+pub fn unread_kind_at(fields: &[crate::Field], i: usize) -> UnreadKind {
+    fields.get(i).map_or(UnreadKind::Dates, unread_kind)
+}
+
 /// The kinds of values counted in [`Batch::unread_dates`], in the order notices name them.
 pub fn unread_dates_kinds(fields: &[crate::Field], counts: &[usize]) -> Vec<UnreadKind> {
     [UnreadKind::Dates, UnreadKind::YesNo, UnreadKind::Numbers]
         .into_iter()
-        .filter(|kind| fields.iter().zip(counts).any(|(field, count)| *count > 0 && unread_kind(field) == *kind))
+        .filter(|kind| counts.iter().enumerate().any(|(i, count)| *count > 0 && unread_kind_at(fields, i) == *kind))
         .collect()
 }
 

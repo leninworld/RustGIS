@@ -36,6 +36,15 @@ fn unread_values_view_leads_match_their_note_kinds() {
         assert_eq!(unread_dates_note(&fields, &counts).map(|n| n.text), Some(note.to_string()));
     }
     assert_eq!(unread_dates_view_lead(&fields, &[0, 0, 0]), None);
+
+    let fields = [Field::new("issued", FieldType::Date), Field::new("area", FieldType::Double)];
+    let counts = [0, 2, 4];
+    assert_eq!(unread_dates_kinds(&fields, &counts), [UnreadKind::Dates, UnreadKind::Numbers]);
+    assert_eq!(unread_dates_view_lead(&fields, &counts), Some("some values in its fields aren't of their field's type and show as empty"));
+    assert_eq!(
+        unread_dates_note(&fields, &counts).map(|n| n.text),
+        Some("6 values aren't dates or numbers and were read as empty, in 'area'".to_string())
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]

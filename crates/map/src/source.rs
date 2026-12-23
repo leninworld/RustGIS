@@ -1386,15 +1386,15 @@ impl UnreadKindsSaid {
         self.0 != 0
     }
 
-    /// The kind of the count at `i`: a count past the fields is taken as dates, as the notice
-    /// takes it.
+    /// The kind of the count at `i`, including the data crate's date fallback past the fields.
     fn kind_at(fields: &[rustgis_data::Field], i: usize) -> rustgis_data::source::UnreadKind {
-        fields.get(i).map_or(rustgis_data::source::UnreadKind::Dates, rustgis_data::source::unread_kind)
+        rustgis_data::source::unread_kind_at(fields, i)
     }
 
+    /// Marks every kind with a nonzero count, including dates for counts past the fields.
     fn mark(&mut self, fields: &[rustgis_data::Field], counts: &[usize]) {
-        for (i, _) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
-            self.0 |= Self::bit(Self::kind_at(fields, i));
+        for kind in rustgis_data::source::unread_dates_kinds(fields, counts) {
+            self.0 |= Self::bit(kind);
         }
     }
 
@@ -3579,7 +3579,8 @@ impl SourceLayer {
 
     /// Takes what reads on `copy` (a copy of this layer's source, drawn elsewhere, with the project
     /// unchanged since) noted, for this one to say under its own marks of what is already said:
-    /// dates and text its reads couldn't give, their other notes, a failure and what its open gave.
+    /// dates, yes/no values, numbers and text its reads couldn't give, their other notes, a failure
+    /// and what its open gave.
     /// Nothing is taken from a copy of another opening. A read that worked on the copy clears the
     /// failure the two shared. Whether the copy holds a window whose ambiguous areas are still to
     /// be said, `areas` saying the layer shows areas: one whose read counted some, that neither
@@ -3590,8 +3591,7 @@ impl SourceLayer {
         if !self.same_opening(copy) {
             return false;
         }
-        let (unread, rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
-        let mut unread = unread;
+        let (mut unread, rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
         // Without the fields the kinds said can't be told apart: take in nothing more, as before.
         if self.unread_kinds_said.any() {
             match self.info() {
@@ -4491,6 +4491,45 @@ mod tests {
         live.take_noted(&mut copy, true);
         assert!(live.login);
         assert_eq!(live.take_conversion_fallback().as_deref(), Some("saved copy"));
+    }
+
+    /// Taking a copy's counts does not repeat a field kind the live layer already said.
+    #[test]
+    fn take_noted_keeps_only_the_copys_unsaid_unread_field_kinds() {
+        use rustgis_data::{Field, FieldType, GeometryType, source::SourceInfo};
+        use std::sync::{Arc, atomic::AtomicU8};
+
+        let handle = ReadFailure {
+            info: SourceInfo {
+                name: "values".into(),
+                format: "test",
+                geometry_type: GeometryType::Point,
+                fields: vec![Field::new("at", FieldType::Date), Field::new("amount", FieldType::Double)],
+                extent: rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0),
+                count: None,
+                crs: "EPSG:4326".into(),
+                indexed: false,
+                notes: Default::default(),
+                zm_dropped: false,
+            },
+            outcome: Arc::new(AtomicU8::new(3)),
+        };
+        let mut live = super::SourceLayer { handle: Some(Arc::new(handle)), ..Default::default() };
+        let mut copy = live.clone();
+        let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+
+        live.saw_unread_dates(&window, &[1, 0], &[]);
+        let (dates, rounded) = live.take_unread_dates();
+        assert_eq!(dates.unwrap().0.text, "1 value isn't a date and was read as empty, in 'at'");
+        assert!(rounded.is_none());
+
+        copy.saw_unread_dates(&window, &[2, 3], &[]);
+        live.take_noted(&mut copy, true);
+        let (numbers, rounded) = live.take_unread_dates();
+        let (note, lead) = numbers.unwrap();
+        assert_eq!(lead, "some values in its number fields aren't numbers and show as empty");
+        assert_eq!(note.text, "3 values aren't numbers and were read as empty, in 'amount'");
+        assert!(rounded.is_none());
     }
 
     /// A copy that holds no window for a moment doesn't make the one it read before news again.
