@@ -1872,6 +1872,7 @@ impl SourceLayer {
             self.read_note_kinds.clone_from(&live.read_note_kinds);
             self.opening_notes.clone_from(&live.opening_notes);
             self.opening_notes_said.clone_from(&live.opening_notes_said);
+            self.unread_kinds_said = live.unread_kinds_said;
         }
     }
 
@@ -5063,6 +5064,31 @@ mod tests {
         assert_eq!(past.unwrap().1, "some values in its date fields aren't dates and show as empty");
         source.saw_unread_dates(&window, &[0, 0, 4], &[]);
         assert_eq!(source.take_unread_dates(), (None, None));
+    }
+
+    /// A layer brought back by undo keeps the unread kinds its live opening said since.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_restored_layer_keeps_the_unread_kinds_said() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+        let fields = vec![Field::new("at", FieldType::DateTime), Field::new("amount", FieldType::Double)];
+        let mut ds = Dataset::new("values", GeometryType::Point, fields);
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Null, Value::Null]);
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let mut live = super::SourceLayer { file_name: Some("values.fgb".into()), embedded: Some(bytes), ..Default::default() };
+        live.open().unwrap();
+        live.wait_open(std::time::Duration::from_secs(5)).unwrap();
+        let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+        live.saw_unread_dates(&window, &[1, 0], &[]);
+        assert!(live.take_unread_dates().0.is_some());
+        let snapshot = live.clone();
+        live.saw_unread_dates(&window, &[0, 2], &[]);
+        assert!(live.take_unread_dates().0.is_some());
+
+        let mut restored = snapshot.clone();
+        restored.keep_read_notes(&live);
+        restored.saw_unread_dates(&window, &[0, 2], &[]);
+        assert_eq!(restored.take_unread_dates(), (None, None), "numbers were said by the live layer");
     }
 
     /// A window read again replaces its counts; another window adds to them; a clean re-read
