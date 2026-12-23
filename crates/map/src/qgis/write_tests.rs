@@ -634,6 +634,45 @@ fn expressions_on_invisible_points_are_written_as_drawn() {
     );
 }
 
+/// A size expression scales a Graduated range's stacked marks but does not give invisible ones
+/// ink: a switched-off range stays switched off without a notice.
+#[test]
+fn a_graduated_range_of_invisible_marks_stays_switched_off() {
+    use crate::symbology::{LineMark, LineMarkers};
+
+    let clear = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Point, 0) };
+    let mut l = layer(GeometryType::Point);
+    l.line_strokes = vec![LineStroke {
+        color: Some(Rgba::TRANSPARENT),
+        markers: Some(LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 8.0, outline: None, ..LineMarkers::default() }),
+        ..LineStroke::default()
+    }];
+    l.renderer = Renderer::Graduated {
+        field: "v".into(),
+        breaks: vec![10.0],
+        symbols: vec![clear],
+        ramp: Default::default(),
+        method: Default::default(),
+        min: 0.0,
+        classes: 1,
+        class_labels: Default::default(),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+        off: [0usize].into(),
+    };
+    l.symbol_by.size = Some("\"size\"".into());
+
+    let written = write_style(&l).unwrap();
+    assert!(
+        written.text.contains(
+            "<range lower=\"-1.7976931348623157e308\" upper=\"1.7976931348623157e308\" label=\"0 – 10\" symbol=\"0\" render=\"false\"/>"
+        ),
+        "{}",
+        written.text
+    );
+    assert_eq!(codes(&written), []);
+}
+
 /// A point of no size in a colour is drawn at a point by RustGIS: written so, and said.
 #[test]
 fn a_point_of_no_size_is_written_as_drawn() {
