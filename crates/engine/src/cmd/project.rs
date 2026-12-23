@@ -1095,7 +1095,7 @@ fn say_shared_dem_names(s: &mut Session) {
     }
 }
 
-/// Window sessions start assigned point cloud opens under the replacement generation.
+/// Window sessions start saved local point cloud opens under the replacement generation.
 pub(crate) fn defer_point_clouds(s: &Session) -> bool {
     cfg!(not(target_arch = "wasm32")) && !s.in_place_wait
 }
