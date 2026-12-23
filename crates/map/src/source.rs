@@ -220,8 +220,9 @@ pub struct SourceLayer {
     /// on shares: set by the first to say them.
     #[serde(skip)]
     conversion_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Values in date fields a view read found weren't dates ([`Batch::unread_dates`]), until
-    /// said by [`SourceLayer::take_unread_dates`]; once said, later reads aren't counted again.
+    /// Values a view read couldn't read as their date, yes/no or number field's type
+    /// ([`Batch::unread_dates`]), until said by [`SourceLayer::take_unread_dates`]; once said,
+    /// later values of any of those field kinds aren't counted again.
     /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
     #[serde(skip)]
     unread_dates: Tally,
@@ -1636,10 +1637,11 @@ impl SourceLayer {
     pub fn unavailable_areas(&self, features: &rustgis_data::Features) -> Option<AmbiguousAreas> {
         self.area_features.as_ref().filter(|key| Weak::ptr_eq(key, &features.allocation_key())).map(|_| self.area_counts)
     }
-    /// Keeps what view reads found of values in date fields that weren't dates, until
+    /// Keeps what view reads found of values that couldn't be read as their field's type, until
     /// [`SourceLayer::take_unread_dates`] says it. Once said, later reads aren't counted: they
     /// read the same features again, and the notice says Load All Features counts them all.
-    /// Each kind is counted until its own notice is said, so saying one doesn't silence the other.
+    /// Unread values and rounded date-times are counted until their own notices are said, so
+    /// saying one doesn't silence the other.
     /// `window` is what the batch was read for ([`WindowKey`]: its extent, and its box in map
     /// units): reading it again replaces its counts, so the same rows aren't counted twice. Two different windows that overlap still count the rows
     /// they share twice; the notice says "so far" and Load All Features counts them all.
@@ -1653,10 +1655,11 @@ impl SourceLayer {
         }
     }
 
-    /// What view reads found of values in date fields that weren't dates
+    /// What view reads found of values that couldn't be read as their date, yes/no or number
+    /// field's type
     /// ([`rustgis_data::source::unread_dates_note`]) and of date-times rounded to the microsecond
     /// ([`rustgis_data::source::rounded_dates_note`]), once for the source.
-    pub fn take_unread_dates(&mut self) -> (Option<rustgis_data::loss::Note>, Option<rustgis_data::loss::Note>) {
+    pub fn take_unread_dates(&mut self) -> (Option<(rustgis_data::loss::Note, &'static str)>, Option<rustgis_data::loss::Note>) {
         let Some(fields) = self.info().map(|i| i.fields.clone()) else { return (None, None) };
         let (unread, rounded) = (std::mem::take(&mut self.unread_dates).total(), std::mem::take(&mut self.rounded_dates).total());
         if unread.is_none() && rounded.is_none() {
@@ -1665,7 +1668,10 @@ impl SourceLayer {
         self.unread_dates_said |= unread.is_some();
         self.rounded_dates_said |= rounded.is_some();
         (
-            unread.and_then(|c| rustgis_data::source::unread_dates_note(&fields, &c)),
+            unread.and_then(|c| {
+                let lead = rustgis_data::source::unread_dates_view_lead(&fields, &c)?;
+                rustgis_data::source::unread_dates_note(&fields, &c).map(|note| (note, lead))
+            }),
             rounded.and_then(|c| rustgis_data::source::rounded_dates_note(&fields, &c)),
         )
     }

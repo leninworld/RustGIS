@@ -527,15 +527,8 @@ pub fn add_unread_dates(counts: &mut Vec<usize>, more: &[usize]) {
     }
 }
 
-/// What a read says of values in date fields that weren't dates ([`Batch::unread_dates`]), naming
-/// the first five fields. `None` when there were none.
-pub fn unread_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<crate::loss::Note> {
-    let total: usize = counts.iter().sum();
-    if total == 0 {
-        return None;
-    }
-    // Fields of other types count values too: text that isn't yes or no ([`yes_no_text`]), text or a
-    // blob that isn't a number ([`number_text`]), a blob.
+/// The kinds of values counted in [`Batch::unread_dates`], in the order notices name them.
+fn unread_dates_kinds(fields: &[crate::Field], counts: &[usize]) -> Vec<&'static str> {
     let mut kinds: Vec<&str> = Vec::new();
     for (f, _) in fields.iter().zip(counts).filter(|(_, n)| **n > 0) {
         let kind = match f.ty {
@@ -550,6 +543,31 @@ pub fn unread_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<cr
     }
     // Dates first, as a read of dates alone always said, then the rest in a fixed order.
     kinds.sort_by_key(|k| ["dates", "yes/no values", "numbers"].iter().position(|n| n == k));
+    kinds
+}
+
+/// The lead-in for what a view read found in [`Batch::unread_dates`]. It uses the same kind
+/// classification as [`unread_dates_note`]. `None` when there were no counted values.
+pub fn unread_dates_view_lead(fields: &[crate::Field], counts: &[usize]) -> Option<&'static str> {
+    if counts.iter().sum::<usize>() == 0 {
+        return None;
+    }
+    Some(match unread_dates_kinds(fields, counts).as_slice() {
+        [] | ["dates"] => "some values in its date fields aren't dates and show as empty",
+        ["yes/no values"] => "some values in its yes/no fields aren't yes or no and show as empty",
+        ["numbers"] => "some values in its number fields aren't numbers and show as empty",
+        _ => "some values in its fields aren't of their field's type and show as empty",
+    })
+}
+
+/// What a read says of values in date, yes/no or number fields that couldn't be read as that
+/// field's type ([`Batch::unread_dates`]), naming the first five fields. `None` when there were none.
+pub fn unread_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<crate::loss::Note> {
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let kinds = unread_dates_kinds(fields, counts);
     let what = match (kinds.as_slice(), total == 1) {
         ([], true) | (["dates"], true) => "1 value isn't a date and was".to_string(),
         ([], false) | (["dates"], false) => format!("{total} values aren't dates and were"),
