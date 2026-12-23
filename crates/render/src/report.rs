@@ -323,7 +323,7 @@ pub fn paginate(doc: &Doc) -> Vec<Page> {
 }
 
 /// Largest page drawn, in pixels (less in the browser): bigger pages are drawn at a lower dpi.
-const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 60_000_000.0 };
+const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 100_000_000.0 };
 
 /// Draws page `n` (0-based) at `dpi`, returning it and its size in millimetres. `layouts` and
 /// `maps` are the project's, for layout pages.
@@ -379,7 +379,6 @@ pub fn page_scale_notice(doc: &Doc, pages: &[Page], n: usize, dpi: f64, layouts:
     match pages.get(n)? {
         Page::Layout(li) => crate::layout::page_scale_notice(&crate::layout::anchored_page(layouts.get(*li)?, maps), dpi, format),
         Page::Flow(_) => {
-            let (wmm, hmm) = flow_size(doc);
             let k = flow_scale(doc, dpi);
             let asked = dpi / 25.4;
             (k < asked * (1.0 - 1e-6)).then(|| {
@@ -387,7 +386,7 @@ pub fn page_scale_notice(doc: &Doc, pages: &[Page], n: usize, dpi: f64, layouts:
                 let drawn = (k * 25.4).floor();
                 let wanted = dpi.round();
                 if format == "PNG" {
-                    let (w, h) = ((wmm * k).round().max(1.0), (hmm * k).round().max(1.0));
+                    let (w, h) = flow_pixels(doc, dpi, k);
                     format!("The PNG is drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}, so it is {w} × {h} pixels")
                 } else {
                     format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
@@ -414,13 +413,22 @@ fn flow_scale(doc: &Doc, dpi: f64) -> f64 {
     k
 }
 
+/// Flowing page pixel dimensions for `dpi` and its already-clamped scale `k`.
+fn flow_pixels(doc: &Doc, dpi: f64, k: f64) -> (u32, u32) {
+    let (wmm, hmm) = flow_size(doc);
+    let asked = dpi / 25.4;
+    // Floor when lowered so integer dimensions cannot put a capped page back over MAX_PIXELS.
+    let pixels = |mm: f64| if k < asked { (mm * k).floor() } else { (mm * k).round() }.max(1.0) as u32;
+    (pixels(wmm), pixels(hmm))
+}
+
 /// Flowing page `n` on a canvas `dpi` dots an inch (recording when `record`), and its size in
 /// millimetres; `None` for a layout's page.
 fn flow_canvas(doc: &Doc, pages: &[Page], n: usize, dpi: f64, record: bool) -> Option<(crate::Canvas, f64, f64)> {
     let Some(Page::Flow(items)) = pages.get(n) else { return None };
     let (wmm, hmm) = flow_size(doc);
     let k = flow_scale(doc, dpi);
-    let (pw, ph) = ((wmm * k).round().max(1.0) as u32, (hmm * k).round().max(1.0) as u32);
+    let (pw, ph) = flow_pixels(doc, dpi, k);
     let mut pm = if record { crate::Canvas::recording(pw, ph)? } else { crate::Canvas::new(pw, ph)? };
     pm.fill(tiny_skia::Color::WHITE);
     let content_w = (wmm - 2.0 * MARGIN).max(10.0);
@@ -801,5 +809,22 @@ mod tests {
             .collect();
         assert!(text_lines.len() > 1 && text_lines.iter().all(|l| width_mm(l, 9.0, false) <= 150.0 - 2.0 * MARGIN + 1e-6));
         assert_eq!(text_lines.concat().len(), 400);
+    }
+
+    #[test]
+    fn flow_canvas_lowered_to_budget_stays_within_max_pixels() {
+        let d = Doc { title: "Budget".into(), width: 300.0, height: 598.0, blocks: Vec::new() };
+        let pages = paginate(&d);
+        let k = flow_scale(&d, 600.0);
+        let (pw, ph) = flow_pixels(&d, 600.0, k);
+        let pixels = f64::from(pw) * f64::from(ph);
+        assert!(pixels <= MAX_PIXELS, "{pw} × {ph} = {pixels} > {MAX_PIXELS}");
+        let notice = page_scale_notice(&d, &pages, 0, 600.0, &[], &[], "PNG").unwrap();
+        assert!(notice.contains(&format!("{pw} × {ph} pixels")), "{notice}");
+
+        // Requested dimensions within budget round normally instead of truncating.
+        let small = Doc { title: "Small".into(), width: 100.0, height: 100.0, blocks: Vec::new() };
+        let small_k = flow_scale(&small, 96.0);
+        assert_eq!(flow_pixels(&small, 96.0, small_k), (378, 378));
     }
 }
