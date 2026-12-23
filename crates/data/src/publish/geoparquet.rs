@@ -204,25 +204,37 @@ fn column_chunks_have_metadata(path: &Path) -> Result<bool> {
     let mut file = crate::provenance::open(path)?;
     let len = file.metadata()?.len();
     if len < 12 {
-        return Err(DataError::Format("GeoParquet: not a Parquet file".into()));
+        return Err(refused(path, "it isn't a Parquet file"));
     }
     file.seek(SeekFrom::End(-12))?;
     let mut tail = [0u8; 12];
     file.read_exact(&mut tail)?;
-    let footer_len = footer_length(&tail).map_err(|_| DataError::Format("GeoParquet: not a Parquet file".into()))?;
-    if footer_len > MAX_FOOTER || footer_len.saturating_add(12) > len {
-        return Err(refused(path, format!("its footer is {footer_len} bytes, too long to inspect safely for column-chunk metadata")));
+    let footer_len = footer_length(&tail).map_err(|_| refused(path, "it isn't a Parquet file"))?;
+    if footer_len > MAX_FOOTER {
+        return Err(refused(
+            path,
+            format!(
+                "its footer is {footer_len} bytes, past the {} MiB limit to inspect safely for column-chunk metadata; export a copy instead",
+                MAX_FOOTER >> 20
+            ),
+        ));
     }
-    let size = usize::try_from(footer_len).map_err(|_| refused(path, "its footer is too long to inspect on this computer"))?;
+    if footer_len.saturating_add(12) > len {
+        return Err(refused(path, format!("its footer length ({footer_len} bytes) exceeds the file size")));
+    }
+    let size = usize::try_from(footer_len)
+        .map_err(|_| refused(path, "its footer is too long to inspect on this computer; export a copy instead"))?;
+    crate::progress::check()?;
     let mut footer = Vec::new();
-    footer.try_reserve_exact(size).map_err(|e| DataError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)))?;
+    footer.try_reserve_exact(size).map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
     footer.resize(size, 0);
-    let back = i64::try_from(footer_len.saturating_add(8)).map_err(|_| refused(path, "its footer is too long to inspect"))?;
+    let back = i64::try_from(footer_len.saturating_add(8))
+        .map_err(|_| refused(path, "its footer is too long to inspect; export a copy instead"))?;
     file.seek(SeekFrom::End(-back))?;
     file.read_exact(&mut footer)?;
     Compact::new(&footer)
         .file_has_column_metadata()
-        .map_err(|why| DataError::Format(format!("GeoParquet: couldn't inspect its footer for column-chunk metadata ({why})")))
+        .map_err(|why| refused(path, format!("couldn't inspect its footer for column-chunk metadata ({why})")))
 }
 
 /// The compact-Thrift types used in a Parquet footer.
@@ -397,7 +409,7 @@ impl<'a> Compact<'a> {
                     return Err("the row groups aren't a list");
                 }
                 let (element, count) = self.list()?;
-                if element != T_STRUCT {
+                if count > 0 && element != T_STRUCT {
                     return Err("a row group isn't a struct");
                 }
                 for _ in 0..count {
@@ -421,7 +433,7 @@ impl<'a> Compact<'a> {
                     return Err("a row group's columns aren't a list");
                 }
                 let (element, count) = self.list()?;
-                if element != T_STRUCT {
+                if count > 0 && element != T_STRUCT {
                     return Err("a column chunk isn't a struct");
                 }
                 for _ in 0..count {
@@ -463,10 +475,10 @@ impl<'a> Compact<'a> {
                     return Err("a column chunk's key-value metadata isn't a list");
                 }
                 let (element, count) = self.list()?;
-                if element != T_STRUCT {
-                    return Err("a column chunk's key-value metadata entry isn't a struct");
-                }
                 if count > 0 {
+                    if element != T_STRUCT {
+                        return Err("a column chunk's key-value metadata entry isn't a struct");
+                    }
                     return Ok(true);
                 }
             } else {
@@ -753,7 +765,7 @@ mod tests {
     /// after them is still found.
     #[test]
     fn column_metadata_after_set_map_and_uuid_is_found() {
-        let mut footer = vec![
+        let footer = [
             // Field 5: set<byte> [1, 2].
             0x5a,
             0x23,
@@ -769,17 +781,36 @@ mod tests {
             T_BOOL_TRUE,
             0x01,
             b'a',
+            // Field 8 (delta 1): list<struct> of 1 entry.
+            0x19,
+            0x1c,
+            T_STOP,
         ];
-        // Field 9 (delta 2) omitted here; insert an unknown UUID at field 1 before field 8:
+        assert!(Compact::new(&footer).column_metadata_has_entries().unwrap());
+
+        // Field 1: unknown UUID (16 bytes), followed by field 8 (delta 7): list<struct> of 1 entry.
         let mut with_uuid = vec![0x1d];
         with_uuid.extend_from_slice(&[0x55; 16]);
-        // Field 8 (delta 7): list<struct> of 1 entry.
         with_uuid.extend_from_slice(&[0x79, 0x1c, T_STOP]);
         assert!(Compact::new(&with_uuid).column_metadata_has_entries().unwrap());
+    }
 
-        // Field 8 (delta 1): list<struct> of 1 entry.
-        footer.extend_from_slice(&[0x19, 0x1c, T_STOP]);
-        assert!(Compact::new(&footer).column_metadata_has_entries().unwrap());
+    /// Empty lists encoded as `0x00` (count 0, element type 0) are accepted at row-group, column,
+    /// and key-value metadata positions, matching `parquet` 60.2, while non-empty lists still
+    /// require struct elements.
+    #[test]
+    fn empty_lists_encoded_with_zero_header_are_accepted() {
+        // FileMetaData field 4 (row_groups): empty list encoded as 0x00.
+        assert!(!Compact::new(&[0x49, 0x00, T_STOP]).file_has_column_metadata().unwrap());
+        // RowGroup field 1 (columns): empty list encoded as 0x00.
+        assert!(!Compact::new(&[0x19, 0x00, T_STOP]).row_group_has_column_metadata().unwrap());
+        // ColumnMetaData field 8 (key_value_metadata): empty list encoded as 0x00.
+        assert!(!Compact::new(&[0x89, 0x00, T_STOP]).column_metadata_has_entries().unwrap());
+        // Non-empty list with non-struct element is still rejected.
+        assert_eq!(
+            Compact::new(&[0x89, 0x13, 0x00, T_STOP]).column_metadata_has_entries(),
+            Err("a column chunk's key-value metadata entry isn't a struct")
+        );
     }
 
     /// Truncated footers and footers nested deeper than `MAX_DEPTH` fail cleanly without panicking.
@@ -795,18 +826,29 @@ mod tests {
         assert_eq!(Compact::new(&deep).file_has_column_metadata(), Err("the footer is nested too deeply"));
     }
 
-    /// Footers claiming more than `MAX_FOOTER` bytes are refused before allocating.
+    /// Footers claiming more than `MAX_FOOTER` bytes are refused by the cap before allocating,
+    /// distinct from footers whose length merely exceeds the file size.
     #[test]
     fn oversized_footer_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("huge_footer.parquet");
+        let over_cap = dir.path().join("huge_footer.parquet");
         let mut bytes = Vec::from(*b"PAR1");
         let over = u32::try_from(MAX_FOOTER + 1).unwrap();
         bytes.extend_from_slice(&over.to_le_bytes());
         bytes.extend_from_slice(b"PAR1");
-        std::fs::write(&path, bytes).unwrap();
-        let error = column_chunks_have_metadata(&path).err().unwrap().to_string();
-        assert!(error.contains("too long to inspect safely"), "{error}");
+        std::fs::write(&over_cap, bytes).unwrap();
+        let error = column_chunks_have_metadata(&over_cap).err().unwrap().to_string();
+        assert!(error.contains("past the 64 MiB limit"), "{error}");
+        assert!(error.contains("export a copy instead"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+
+        let truncated = dir.path().join("short_footer.parquet");
+        let mut short = Vec::from(*b"PAR1");
+        short.extend_from_slice(&100u32.to_le_bytes());
+        short.extend_from_slice(b"PAR1");
+        std::fs::write(&truncated, short).unwrap();
+        let error = column_chunks_have_metadata(&truncated).err().unwrap().to_string();
+        assert!(error.contains("exceeds the file size"), "{error}");
         assert!(error.contains("nothing was written"), "{error}");
     }
 
@@ -816,9 +858,10 @@ mod tests {
     fn column_chunk_metadata_check_enforces_open_guard() {
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path(), None);
-        let guard = crate::open_guard::Guard::new(vec![dir.path().to_path_buf()], std::slice::from_ref(&path), "test");
+        let guard = crate::open_guard::Guard::new(vec![dir.path().to_path_buf()], std::slice::from_ref(&path), "custom-guard-reason");
         let error = crate::open_guard::with_guard(Some(guard), || column_chunks_have_metadata(&path)).err().unwrap().to_string();
-        assert!(error.contains("test"), "{error}");
+        assert!(error.contains("RustGIS's own settings, data or plugin folders"), "{error}");
+        assert!(error.contains("custom-guard-reason"), "{error}");
     }
 
     /// A collection count must fit the bytes left even when its element type is boolean.
