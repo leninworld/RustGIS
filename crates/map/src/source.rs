@@ -4539,7 +4539,7 @@ mod tests {
             ..Default::default()
         };
 
-        source.open_saved(&[]).unwrap();
+        source.open_saved(&[], false).unwrap();
         assert!(source.take_read_notes().is_empty());
         *opening.lock().unwrap() = Some(Ok(handle.clone()));
         source.open_for_fields(&[]).unwrap();
@@ -4612,7 +4612,7 @@ mod tests {
         let note = "GDAL: 2 features of another geometry type were left out";
         let (mut live, open) = reconversion_of(note);
         open.run();
-        live.open_saved(&[]).unwrap();
+        live.open_saved(&[], false).unwrap();
         assert!(live.take_read_notes().is_empty());
         assert_eq!(live.take_conversion_notes(), vec![note]);
         assert!(live.take_conversion_notes().is_empty());
