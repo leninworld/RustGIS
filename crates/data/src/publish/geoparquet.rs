@@ -3,7 +3,7 @@
 
 use super::{Published, refuse_link, refused, source_lock};
 use crate::source::FeatureSource;
-use crate::source::parquet::ParquetSource;
+use crate::source::parquet::{MAX_FOOTER, ParquetSource, footer_length};
 use crate::sync::{FileSync, Synced};
 use crate::{DataError, Dataset, Result};
 use std::path::Path;
@@ -193,33 +193,24 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes })
 }
 
-/// The most footer metadata held to inspect column chunks, matching the bound on a footer read by
-/// address in [`crate::source::parquet`]. Publish refuses a larger footer rather than risking an
-/// unbounded second copy beside the one `parquet` reads.
-const MAX_FOOTER_METADATA: u64 = 64 << 20;
-
 /// Whether any column chunk in the Parquet file at `path` has a non-empty
 /// `ColumnMetaData.key_value_metadata` (field 8). `parquet` 60.2 deliberately skips that field on
 /// read and cannot write it, so Publish to Source uses this small compact-Thrift inspection before
-/// it rewrites a file. The footer was already accepted as Parquet by the ordinary reader; this
-/// parser nevertheless treats every length, nesting level and byte as hostile.
+/// it rewrites a file. The file is unverified when this runs (before [`ParquetSource::open_path`]),
+/// so the magic, footer length, nesting and every byte read are treated as hostile.
 fn column_chunks_have_metadata(path: &Path) -> Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::provenance::open(path)?;
     let len = file.metadata()?.len();
-    if len < 8 {
+    if len < 12 {
         return Err(DataError::Format("GeoParquet: not a Parquet file".into()));
     }
-    file.seek(SeekFrom::End(-8))?;
-    let mut tail = [0u8; 8];
+    file.seek(SeekFrom::End(-12))?;
+    let mut tail = [0u8; 12];
     file.read_exact(&mut tail)?;
-    if tail.get(4..) != Some(b"PAR1".as_slice()) {
-        return Err(DataError::Format("GeoParquet: not a Parquet file".into()));
-    }
-    let footer_len = tail.get(..4).and_then(|v| v.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
-    let footer_len = u64::from(footer_len);
-    if footer_len > MAX_FOOTER_METADATA || footer_len.saturating_add(8) > len {
+    let footer_len = footer_length(&tail).map_err(|_| DataError::Format("GeoParquet: not a Parquet file".into()))?;
+    if footer_len > MAX_FOOTER || footer_len.saturating_add(12) > len {
         return Err(refused(path, format!("its footer is {footer_len} bytes, too long to inspect safely for column-chunk metadata")));
     }
     let size = usize::try_from(footer_len).map_err(|_| refused(path, "its footer is too long to inspect on this computer"))?;
@@ -248,6 +239,7 @@ const T_LIST: u8 = 9;
 const T_SET: u8 = 10;
 const T_MAP: u8 = 11;
 const T_STRUCT: u8 = 12;
+const T_UUID: u8 = 13;
 
 /// A bounded compact-Thrift cursor. It decodes only enough structure to reach field 8 of every
 /// column's metadata; everything else is skipped by type.
@@ -370,16 +362,18 @@ impl<'a> Compact<'a> {
                 Ok(())
             }
             T_STRUCT => self.skip_struct(depth.saturating_add(1)),
+            T_UUID => self.skip_bytes(16),
             _ => Err("the footer uses an unknown compact-Thrift type"),
         }
     }
 
     /// A boolean struct field stores its value in the field's type nibble, so [`Self::skip`]
-    /// consumes no value byte. Collection booleans instead carry one compact boolean byte each.
+    /// consumes no value byte. Collection booleans instead carry one compact boolean byte each
+    /// (`0` or `2` for false, `1` for true, matching `parquet` 60.2).
     fn skip_collection_value(&mut self, ty: u8, depth: usize) -> std::result::Result<(), &'static str> {
         if matches!(ty, T_BOOL_TRUE | T_BOOL_FALSE) {
             return match self.byte()? {
-                T_BOOL_TRUE | T_BOOL_FALSE => Ok(()),
+                0 | T_BOOL_TRUE | T_BOOL_FALSE => Ok(()),
                 _ => Err("a footer collection has an invalid boolean"),
             };
         }
@@ -746,13 +740,85 @@ mod tests {
         parquet::file::reader::SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap().metadata().clone()
     }
 
-    /// Booleans in an unknown collection consume their value bytes, leaving the following field
-    /// header aligned so field 8 is still found.
+    /// Booleans in an unknown collection consume their value bytes (including `0` for false as
+    /// written by Go Thrift), leaving the following field header aligned so field 8 is still found.
     #[test]
     fn column_metadata_after_an_unknown_boolean_list_is_found() {
-        // Field 7: list<bool> [true, false, true]. Field 8: a list containing one struct.
-        let footer = [0x79, 0x31, T_BOOL_TRUE, T_BOOL_FALSE, T_BOOL_TRUE, 0x19, 0x1c, T_STOP];
+        // Field 7: list<bool> [true, false (0x02), false (0x00)]. Field 8: a list containing one struct.
+        let footer = [0x79, 0x31, T_BOOL_TRUE, T_BOOL_FALSE, 0x00, 0x19, 0x1c, T_STOP];
         assert!(Compact::new(&footer).column_metadata_has_entries().unwrap());
+    }
+
+    /// Unknown `set`, `map` (empty and non-empty), and `uuid` fields are skipped cleanly so field 8
+    /// after them is still found.
+    #[test]
+    fn column_metadata_after_set_map_and_uuid_is_found() {
+        let mut footer = vec![
+            // Field 5: set<byte> [1, 2].
+            0x5a,
+            0x23,
+            0x01,
+            0x02,
+            // Field 6: empty map.
+            0x1b,
+            0x00,
+            // Field 7: map<bool, binary> {true => "a"} (delta 1, count 1, types bool|binary).
+            0x1b,
+            0x01,
+            (T_BOOL_TRUE << 4) | T_BINARY,
+            T_BOOL_TRUE,
+            0x01,
+            b'a',
+        ];
+        // Field 9 (delta 2) omitted here; insert an unknown UUID at field 1 before field 8:
+        let mut with_uuid = vec![0x1d];
+        with_uuid.extend_from_slice(&[0x55; 16]);
+        // Field 8 (delta 7): list<struct> of 1 entry.
+        with_uuid.extend_from_slice(&[0x79, 0x1c, T_STOP]);
+        assert!(Compact::new(&with_uuid).column_metadata_has_entries().unwrap());
+
+        // Field 8 (delta 1): list<struct> of 1 entry.
+        footer.extend_from_slice(&[0x19, 0x1c, T_STOP]);
+        assert!(Compact::new(&footer).column_metadata_has_entries().unwrap());
+    }
+
+    /// Truncated footers and footers nested deeper than `MAX_DEPTH` fail cleanly without panicking.
+    #[test]
+    fn hostile_compact_footers_are_rejected() {
+        // Truncated inside a binary field (length <= total bytes, but exceeds remaining bytes).
+        let truncated = [0x18, 0x03, b'a', b'b'];
+        assert_eq!(Compact::new(&truncated).column_metadata_has_entries(), Err("the footer ends inside a value"));
+
+        // Nested structs beyond MAX_DEPTH.
+        let mut deep = vec![0x1c; Compact::MAX_DEPTH + 2];
+        deep.push(T_STOP);
+        assert_eq!(Compact::new(&deep).file_has_column_metadata(), Err("the footer is nested too deeply"));
+    }
+
+    /// Footers claiming more than `MAX_FOOTER` bytes are refused before allocating.
+    #[test]
+    fn oversized_footer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge_footer.parquet");
+        let mut bytes = Vec::from(*b"PAR1");
+        let over = u32::try_from(MAX_FOOTER + 1).unwrap();
+        bytes.extend_from_slice(&over.to_le_bytes());
+        bytes.extend_from_slice(b"PAR1");
+        std::fs::write(&path, bytes).unwrap();
+        let error = column_chunks_have_metadata(&path).err().unwrap().to_string();
+        assert!(error.contains("too long to inspect safely"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+    }
+
+    /// Footer inspection goes through the provenance open guard, so a protected path is refused
+    /// before reading.
+    #[test]
+    fn column_chunk_metadata_check_enforces_open_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), None);
+        let guard = crate::open_guard::Guard::new(vec![dir.path().to_path_buf()], std::slice::from_ref(&path), "test");
+        let error = crate::open_guard::with_guard(Some(guard), || column_chunks_have_metadata(&path)).err().unwrap().to_string();
+        assert!(error.contains("test"), "{error}");
     }
 
     /// A collection count must fit the bytes left even when its element type is boolean.
