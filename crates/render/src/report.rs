@@ -431,7 +431,7 @@ fn flow_canvas(doc: &Doc, pages: &[Page], n: usize, dpi: f64, record: bool) -> O
     let (wmm, hmm) = flow_size(doc);
     let k = flow_scale(doc, dpi);
     let (pw, ph) = flow_pixels(doc, dpi, k);
-    let mut pm = if record { crate::Canvas::recording(pw, ph)? } else { crate::Canvas::new(pw, ph)? };
+    let mut pm = if record { crate::Canvas::try_recording(pw, ph)? } else { crate::Canvas::try_new(pw, ph)? };
     pm.fill(tiny_skia::Color::WHITE);
     let content_w = (wmm - 2.0 * MARGIN).max(10.0);
     let content_h = ((hmm - MARGIN - FOOTER).max(MARGIN + 20.0)) - MARGIN;

@@ -752,8 +752,11 @@ fn draw_page(
     // the layer's status in `map.tiles` (#4201).
     let _off_view = rustgis_tiles::status::off_view();
     let ppp = k / PT_PER_MM;
-    let mut pm =
-        if record.is_some() { Canvas::recording(bounds.width(), bounds.height())? } else { Canvas::new(bounds.width(), bounds.height())? };
+    let mut pm = if record.is_some() {
+        Canvas::try_recording(bounds.width(), bounds.height())?
+    } else {
+        Canvas::try_new(bounds.width(), bounds.height())?
+    };
     if element.is_none() {
         // The page's colour (#2855), white unless given.
         let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
@@ -924,10 +927,15 @@ fn draw_page(
                 };
                 let mut failed_source = None;
                 let mut cut_here = false;
-                let (drawn, alloc_failed) = crate::canvas::with_alloc_failure(|| {
-                    frame_canvas(map, &view, pm.is_recording(), (&mut pending.frames, &mut cut_here), over, &mut failed_source, env)
-                });
-                let drawn = match drawn {
+                let drawn = match frame_canvas(
+                    map,
+                    &view,
+                    pm.is_recording(),
+                    (&mut pending.frames, &mut cut_here),
+                    over,
+                    &mut failed_source,
+                    env,
+                ) {
                     Ok(drawn) => drawn,
                     Err(why) => {
                         *source_error = Some(why);
@@ -937,10 +945,6 @@ fn draw_page(
                 let Some(mut frame_pm) = drawn else {
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
-                        return None;
-                    }
-                    if alloc_failed {
-                        *source_error = Some("the page is too large to draw".to_string());
                         return None;
                     }
                     // Preserve upstream's best-effort page export for ordinary maps.
