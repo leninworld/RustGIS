@@ -7646,6 +7646,19 @@ fn probe_live(live: &LiveDb, tables: Vec<LiveTable>, crs: Option<&str>) -> rustg
     Ok(slots.into_iter().filter_map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner())).collect())
 }
 
+/// Losses kept from a database source whose read count is zero: omitted-row losses (such as rows
+/// left out for another SRID) still apply when no rows matched, while assumptions that apply only
+/// to imported rows (such as `AssumedCrs` on an empty unconstrained table) are suppressed.
+#[cfg(not(target_arch = "wasm32"))]
+fn retained_empty_losses(notes: &rustgis_data::loss::Notes, name: &str) -> Vec<rustgis_data::loss::Note> {
+    notes
+        .iter()
+        .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedFeature))
+        .cloned()
+        .map(|note| note.prefixed(name))
+        .collect()
+}
+
 /// Adds the probed tables of a live database as layers (see [`add_live`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn land_live(
@@ -7708,7 +7721,7 @@ fn land_live(
                 None => t.display(),
             };
             if src.info().count == Some(0) {
-                empty_losses.extend(src.info().notes.iter().filter(|note| note.loss.is_some()).cloned().map(|note| note.prefixed(&name)));
+                empty_losses.extend(retained_empty_losses(&src.info().notes, &name));
                 continue;
             }
             let (database, table, family, crs) = (original.clone(), t.label(), Some(family), crs.map(str::to_string));
@@ -8422,7 +8435,8 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     if super::group_file::holds_group(text) {
         return super::group_file::add_within(s, text, reach, &Value::Null);
     }
-    let mut layer: rustgis_map::Layer = serde_json::from_str(text).map_err(|e| format!("not a RustGIS layer file: {e}"))?;
+    let mut layer: rustgis_map::Layer =
+        crate::project::parsed(text, "layer file")?.map_err(|e| format!("not a RustGIS layer file: {e}"))?;
     if layer.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:")) {
         return Err("a layer file cannot contain runtime GeoLibre download reservations".into());
     }
@@ -14770,6 +14784,32 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn empty_database_losses_keep_dropped_features_and_suppress_assumed_crs() {
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        let mut notes = Notes::new();
+        notes.push(Note::loss(LossCode::AssumedCrs, "the geometry doesn't say its coordinate system; read as longitude/latitude"));
+        notes.push(Note::loss(
+            LossCode::DroppedFeature,
+            "the column doesn't fix a coordinate system: 2 rows were left out because their SRID isn't EPSG:4326",
+        ));
+        notes.push("plain unchecked note");
+
+        let kept = super::retained_empty_losses(&notes, "Parcels");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].loss, Some(LossCode::DroppedFeature));
+        assert!(kept[0].text.starts_with("Parcels:") && kept[0].text.contains("2 rows were left out"), "{}", kept[0].text);
+
+        // An empty unconstrained table with only an AssumedCrs note stays silent.
+        let mut assumed_only = Notes::new();
+        assumed_only.push(Note::loss(LossCode::AssumedCrs, "assumed lon/lat"));
+        assert!(super::retained_empty_losses(&assumed_only, "Empty").is_empty());
+
+        // A clean empty table emits nothing.
+        assert!(super::retained_empty_losses(&Notes::new(), "Clean").is_empty());
+    }
 
     /// An unconstrained PostGIS column whose first row is a point in EPSG:4326 and second is a
     /// polygon in EPSG:3857 reaches `layer.addDatabase` as two one-row layers. Each family's SRID

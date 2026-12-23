@@ -1080,8 +1080,17 @@ impl SqlServerSource {
         {
             notes.push(note);
         }
-        let rows =
-            conn.query(&format!("SELECT TOP (1) {g}.STSrid FROM {from} t WHERE {g} IS NOT NULL{}", family_clause(&g, family)), &[])?;
+        let base_srid = format!("SELECT TOP (1) {g}.STSrid FROM {from} t WHERE {g} IS NOT NULL");
+        let rows = if family.is_some() {
+            // Bounded like the other opening probes: when `families()` timed out on a large table
+            // and guessed all three families, an absent family falls back to the first non-null row.
+            match conn.query_within(&format!("{base_srid}{}", family_clause(&g, family)), &[], PROBE_TIMEOUT)? {
+                Some(rows) => rows,
+                None => conn.query(&base_srid, &[])?,
+            }
+        } else {
+            conn.query(&base_srid, &[])?
+        };
         let raw_srid =
             rows.first().and_then(|r| int_of(at(r, 0))).and_then(|n| u32::try_from(n).ok()).unwrap_or(if geography { 4326 } else { 0 });
         let mut srid = raw_srid;
@@ -1175,8 +1184,9 @@ impl SqlServerSource {
             pushed: None,
         };
         src.info.indexed = src.has_index();
-        src.check_other_srid();
-        src.info.count = src.count_rows();
+        let estimate = src.row_estimate();
+        src.info.count = src.count_rows(estimate);
+        src.check_other_srid(estimate);
         if src.info.count != Some(0) {
             src.info.extent = src.measure();
             if src.info.extent.is_empty() {
@@ -1202,10 +1212,35 @@ impl SqlServerSource {
         self.conn.query("SELECT TOP (1) 1 FROM sys.spatial_indexes si JOIN sys.index_columns ic ON ic.object_id = si.object_id AND ic.index_id = si.index_id JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE si.object_id = OBJECT_ID(@P1) AND c.name = @P2", &[&self.table.sql_from(), &self.table.column]).ok().is_some_and(|r| !r.is_empty())
     }
 
-    /// Counts rows omitted only because their row-level SRID differs from the first geometry's,
-    /// within the same bound as the other opening probes.
-    fn check_other_srid(&mut self) {
-        if self.raw_srid == 0 {
+    /// The table's partition row count when rows are read from the table itself.
+    fn row_estimate(&self) -> Option<u64> {
+        // The table's own row count stands for the rows read only when they are read from it: a
+        // versioned class's table holds other versions' rows, or lacks the Default's edits.
+        let own = self.from == self.table.sql_from();
+        own.then(|| {
+            self.conn
+                .query(
+                    "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)",
+                    &[&self.table.sql_from()],
+                )
+                .ok()
+                .and_then(|r| first_count(&r))
+        })
+        .flatten()
+    }
+
+    /// Counts rows omitted only because their row-level SRID differs from the first geometry's
+    /// (including when the inferred SRID is 0, since [`Self::filter`] still enforces `STSrid = 0`),
+    /// within the same bound as the other opening probes. Large tables and tables whose row count
+    /// already timed out skip the scan; a completed zero is silent.
+    fn check_other_srid(&mut self, estimate: Option<u64>) {
+        let srid = i64::from(self.raw_srid);
+        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
+            return;
+        }
+        if self.info.count.is_none() {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
             return;
         }
         let g = ident(&self.table.column);
@@ -1214,31 +1249,22 @@ impl SqlServerSource {
         match self.conn.query_within(&sql, &[], PROBE_TIMEOUT) {
             Ok(Some(rows)) => match first_count(&rows) {
                 Some(rows) => {
-                    if let Some(note) = super::other_srid_note(i64::from(self.raw_srid), rows) {
+                    if let Some(note) = super::other_srid_note(srid, rows) {
                         self.info.notes.push(note);
                     }
                 }
-                None => self.info.notes.push(super::other_srid_unchecked_note(i64::from(self.raw_srid), PROBE_TIMEOUT)),
+                None => self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount)),
             },
-            Ok(None) | Err(_) => self.info.notes.push(super::other_srid_unchecked_note(i64::from(self.raw_srid), PROBE_TIMEOUT)),
+            Ok(None) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(PROBE_TIMEOUT)));
+            }
+            Err(e) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
+            }
         }
     }
 
-    fn count_rows(&self) -> Option<u64> {
-        // The table's own row count stands for the rows read only when they are read from it: a
-        // versioned class's table holds other versions' rows, or lacks the Default's edits.
-        let own = self.from == self.table.sql_from();
-        let estimate = own
-            .then(|| {
-                self.conn
-                    .query(
-                        "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)",
-                        &[&self.table.sql_from()],
-                    )
-                    .ok()
-                    .and_then(|r| first_count(&r))
-            })
-            .flatten();
+    fn count_rows(&self, estimate: Option<u64>) -> Option<u64> {
         match estimate {
             Some(n) if n >= EXACT_COUNT_BELOW => Some(n),
             _ => {
@@ -2040,6 +2066,13 @@ mod tests {
         let conn = connect(&address, true).unwrap_or_else(|e| panic!("{e}"));
         let run = |sql: &str| conn.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
         let name = format!("rustgis_srid_test_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.query(&format!("DROP TABLE IF EXISTS dbo.{0}_mixed, dbo.{0}_clean", self.1), &[]);
+            }
+        }
+        let _dropped = Dropped(&conn, &name);
         run(&format!("DROP TABLE IF EXISTS dbo.{name}_mixed, dbo.{name}_clean"));
         run(&format!("CREATE TABLE dbo.{name}_mixed (id INT PRIMARY KEY, g geometry NOT NULL)"));
         run(&format!("INSERT INTO dbo.{name}_mixed VALUES (1, geometry::Point(1, 2, 4326)), (2, geometry::Point(3, 4, 3857))"));
@@ -2054,7 +2087,6 @@ mod tests {
         assert_eq!(losses.len(), 1, "{:?}", mixed.info().notes);
         assert!(losses[0].contains("1 row was left out") && losses[0].contains("EPSG:"), "{}", losses[0].text);
         let clean = open("clean");
-        run(&format!("DROP TABLE dbo.{name}_mixed; DROP TABLE dbo.{name}_clean"));
         assert!(!clean.info().notes.iter().any(|n| n.contains("doesn't fix a coordinate system")), "{:?}", clean.info().notes);
     }
 

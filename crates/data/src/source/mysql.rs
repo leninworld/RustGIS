@@ -835,19 +835,31 @@ impl MysqlSource {
         let raw_srid = match declared {
             Some(s) => s,
             None => {
-                let family = family.map_or_else(String::new, |family| {
+                let base = format!("SELECT ST_SRID({g}) FROM {from} WHERE {g} IS NOT NULL");
+                let scoped = family.filter(|_| table.declared_family().is_none()).map(|family| {
                     let dimension = match family {
                         Family::Points => 0,
                         Family::Lines => 1,
                         Family::Polygons => 2,
                     };
-                    format!(" AND ST_Dimension({g}) = {dimension}")
+                    server.timed(&format!("{base} AND ST_Dimension({g}) = {dimension} LIMIT 1"), PROBE_TIMEOUT)
                 });
-                conn.with(|c| {
-                    c.query_first::<Option<u32>, _>(format!("SELECT ST_SRID({g}) FROM {from} WHERE {g} IS NOT NULL{family} LIMIT 1"))
-                })?
-                .flatten()
-                .unwrap_or(0)
+                let row = if let Some(sql) = scoped {
+                    // Bounded like the other opening probes: when `families()` timed out on a
+                    // large table and guessed all three families, an absent family falls back to
+                    // the first non-null row instead of failing open.
+                    let first: Option<Option<Option<u32>>> = conn.with(|c| match c.query_first(sql.as_str()) {
+                        Err(e) if Server::timed_out(&e) => Ok(None),
+                        result => result.map(Some),
+                    })?;
+                    match first {
+                        Some(row) => row,
+                        None => conn.with(|c| c.query_first::<Option<u32>, _>(format!("{base} LIMIT 1")))?,
+                    }
+                } else {
+                    conn.with(|c| c.query_first::<Option<u32>, _>(format!("{base} LIMIT 1")))?
+                };
+                row.flatten().unwrap_or(0)
             }
         };
         let constrained = declared.is_some();
@@ -948,8 +960,9 @@ impl MysqlSource {
             pushed: None,
         };
         src.info.indexed = src.has_index();
-        src.check_other_srid();
-        src.info.count = src.count_rows();
+        let estimate = src.row_estimate();
+        src.info.count = src.count_rows(estimate);
+        src.check_other_srid(estimate);
         if src.info.count != Some(0) {
             src.info.extent = src.measure();
             if src.info.extent.is_empty() {
@@ -975,10 +988,35 @@ impl MysqlSource {
             .is_some()
     }
 
-    /// Counts rows omitted only because an unconstrained column carries another SRID. The query
-    /// has the same time bound as the other opening probes.
-    fn check_other_srid(&mut self) {
+    /// The catalog's row estimate for the table (`None` for a view).
+    fn row_estimate(&self) -> Option<u64> {
+        let t = &self.table;
+        self.conn
+            .with(|c| {
+                c.exec_first::<Option<u64>, _, _>(
+                    "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&t.schema, &t.name),
+                )
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    /// Counts rows omitted only because an unconstrained column carries another SRID. Large tables
+    /// (at or above [`EXACT_COUNT_BELOW`]) and tables whose row count already timed out skip the
+    /// scan and say only that rows in another SRID are left out; a completed zero is silent.
+    fn check_other_srid(&mut self, estimate: Option<u64>) {
         if self.constrained || self.raw_srid == 0 {
+            return;
+        }
+        let srid = i64::from(self.raw_srid);
+        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
+            return;
+        }
+        if self.info.count.is_none() {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
             return;
         }
         let g = ident(&self.table.column);
@@ -992,36 +1030,31 @@ impl MysqlSource {
             filter.push_str(&format!(" AND ST_Dimension({g}) = {dimension}"));
         }
         let sql = self.conn.server.timed(&format!("SELECT COUNT(*) FROM {} WHERE {filter}", self.table.sql_from()), PROBE_TIMEOUT);
-        let probe: Result<Option<Option<u64>>> = self.conn.with(|c| match c.query_first(sql.as_str()) {
+        let probe: Result<Option<Option<Option<u64>>>> = self.conn.with(|c| match c.query_first(sql.as_str()) {
             Err(e) if Server::timed_out(&e) => Ok(None),
-            result => result,
+            result => result.map(Some),
         });
         match probe {
-            Ok(Some(Some(rows))) => {
-                if let Some(note) = super::other_srid_note(i64::from(self.raw_srid), rows) {
+            Ok(Some(Some(Some(rows)))) => {
+                if let Some(note) = super::other_srid_note(srid, rows) {
                     self.info.notes.push(note);
                 }
             }
-            Ok(Some(None) | None) | Err(_) => {
-                self.info.notes.push(super::other_srid_unchecked_note(i64::from(self.raw_srid), PROBE_TIMEOUT));
+            Ok(Some(_)) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
+            }
+            Ok(None) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(PROBE_TIMEOUT)));
+            }
+            Err(e) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
             }
         }
     }
 
     /// The rows with a geometry (of the family read), exactly unless the table is large.
-    fn count_rows(&self) -> Option<u64> {
+    fn count_rows(&self, estimate: Option<u64>) -> Option<u64> {
         let t = &self.table;
-        let estimate = self
-            .conn
-            .with(|c| {
-                c.exec_first::<Option<u64>, _, _>(
-                    "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                    (&t.schema, &t.name),
-                )
-            })
-            .ok()
-            .flatten()
-            .flatten();
         match estimate {
             Some(n) if n >= EXACT_COUNT_BELOW => Some(n),
             // No estimate (a view) or a small one: counted, within the probe's time.
