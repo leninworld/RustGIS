@@ -14670,6 +14670,8 @@ fn automatic_graduated_class_count(p: &Value) -> Result<usize, String> {
 /// download, so it has no background path yet (#1562). That one pass grows with the layer.
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
+    // Checked before anything else, whichever symbology reads it.
+    let given_field = field_param(p, "field")?;
     let kind = ps(p, "type").unwrap_or("single").to_ascii_lowercase();
     // The layer's own ramp: kept when no other is named and the type stays, and found by name even
     // after a custom ramp has been deleted from the project.
@@ -14711,7 +14713,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     }
     .filter(|f| l.dataset.field_index(f).is_some());
     let field = |numeric_only: bool| -> Result<String, String> {
-        if let Some(x) = field_param(p, "field")? {
+        if let Some(x) = given_field {
             return Ok(x.to_string());
         }
         last_field
@@ -14744,7 +14746,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::String(t)) => Some(t.trim().to_string()),
         Some(_) => return Err("expression is text".into()),
     };
-    if expression.is_some() && field_param(p, "field")?.is_some() {
+    if expression.is_some() && given_field.is_some() {
         return Err("give a field or an expression, not both".into());
     }
     if expression.is_some() && !matches!(kind.as_str(), "unique" | "uniquevalues") {

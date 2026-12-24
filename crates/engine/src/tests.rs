@@ -36966,7 +36966,9 @@ fn symbology_field_parameter_type_is_checked() {
     for bad in [json!(5), json!(true)] {
         let mut s = timed_events();
         let refused = format!("[error.invalid-parameter] field must be text, not {bad}");
-        assert_eq!(s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": bad})).unwrap_err(), refused);
+        for kind in [json!("unique"), json!("single"), Value::Null] {
+            assert_eq!(s.run("layer.symbology", &json!({"layer": "Events", "type": kind, "field": bad})).unwrap_err(), refused, "{kind}");
+        }
         assert_eq!(
             s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": bad, "expression": "1"})).unwrap_err(),
             refused
