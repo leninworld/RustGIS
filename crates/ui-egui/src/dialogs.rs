@@ -1155,16 +1155,17 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 let text = app.dialogs.text.trim();
                 // Once it reads, what it would write in the rows Calculate writes first (#2817):
                 // the first three of the layer or standalone table selection, in the order
-                // Calculate takes it, else the first three. A layer's checks too, which say which
-                // rows the edit would be refused for (#2837); a standalone table has none.
+                // Calculate takes it, else the first three. Include the same selection checks
+                // which can refuse the edit (#2837, #5559).
                 let layer = app.dialogs.field_target(&app.session);
                 let selected = match app.dialogs.table {
-                    Some((_, id)) => crate::table::selected_table_rows(&app.table, &app.session, id).unwrap_or(&[]),
-                    None => layer.map_or(&[][..], |l| &l.selection[..]),
+                    Some((_, id)) => crate::table::calculation_rows(app, id),
+                    None => Ok(layer.map_or(&[][..], |l| &l.selection[..])),
                 };
                 let design = layer.map(|l| &l.design);
                 let field = Some(&app.dialogs.a).filter(|a| fields.contains(a));
                 let reads = data(app).filter(|_| !text.is_empty() && !crate::exprcomplete::offering(ui, id)).map(|d| {
+                    let selected = selected?;
                     // A selected row the layer no longer has gets nothing written: it takes no place.
                     let rows: Vec<usize> = if selected.is_empty() {
                         (0..PREVIEW_ROWS).collect()

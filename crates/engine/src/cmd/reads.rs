@@ -522,7 +522,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
     // A layer edit's worker copies the rows taken here: they must still be the layer's when it
     // starts, so the memory checked then is what it copies (#2431). A row-addressed table edit
     // (delete, or Calculate Field with `rows`) takes the same identity only as a guard: it is
-    // refused if its rows changed while it waited.
+    // refused if the table's row storage changed while it waited, a value edit included.
     let rows = match table {
         Some((_, id, _))
             if spec.id == "edit.delete" || (spec.id == "edit.calculateField" && params.get("rows").is_some_and(|rows| !rows.is_null())) =>

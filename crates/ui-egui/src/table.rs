@@ -175,15 +175,29 @@ fn rows_param(rows: &[usize]) -> Option<Value> {
     Some(Value::Array(out))
 }
 
-/// Calculate Field's optional `"rows"` for the standalone table it names. Empty means every row.
-/// The selected indexes are source row numbers even when the view is sorted or filtered.
-pub(crate) fn calculation_rows_param(app: &RustGisApp, id: u32) -> Result<Option<Value>, String> {
+/// The source rows Calculate Field will use for standalone table `id`. Empty means every row. A
+/// retained selection is refused while another view is shown, because silently ignoring it would
+/// change rows the user can't see.
+pub(crate) fn calculation_rows(app: &RustGisApp, id: u32) -> Result<&[usize], String> {
     let rows = selected_table_rows(&app.table, &app.session, id).ok_or("no such table")?;
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(rows);
+    }
+    if !shown_table_selection(app).is_some_and(|(shown, _)| shown == id) {
+        return Err(tl!("The table's selected rows aren't shown. Open the table to calculate them, or clear its selection.").into());
     }
     if rows_moving(app, id).is_some() {
         return Err(tl!("The table's last edit is still being made: calculate once it has finished.").into());
+    }
+    Ok(rows)
+}
+
+/// Calculate Field's optional `"rows"` for the standalone table it names. The selected indexes
+/// are source row numbers even when the view is sorted or filtered.
+pub(crate) fn calculation_rows_param(app: &RustGisApp, id: u32) -> Result<Option<Value>, String> {
+    let rows = calculation_rows(app, id)?;
+    if rows.is_empty() {
+        return Ok(None);
     }
     rows_param(rows).map(Some).ok_or_else(|| tl!("Too many separate row ranges. Calculate in smaller groups.").into())
 }
@@ -2615,8 +2629,9 @@ mod tests {
         assert_eq!(rows_param(&[usize::MAX - 1, usize::MAX]), Some(json!([[usize::MAX - 1, usize::MAX]])));
     }
 
-    /// Calculate Field's dialog sends the table view's selected source rows as the same compact
-    /// runs as Delete, and omits rows when nothing is selected (#5559).
+    /// Calculate Field and its preview use the shown table view's selected source rows, refuse a
+    /// retained selection the view no longer shows, and use every row when none is selected
+    /// (#5559).
     #[test]
     fn calculate_field_dialog_sends_selected_table_rows() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -2625,13 +2640,21 @@ mod tests {
         let table = app.session.project.table(id).unwrap().clone();
         // These are source rows, regardless of the view sorting them by name before they were
         // clicked: a scattered selection is encoded without display positions.
+        app.session.table_standalone = Some(id);
         app.table.sort = Some((0, true));
         app.table.select_table_rows(&table, &[3, 1, 2], "new");
         app.dialogs.open_on_table("calculateField", &app.session, id).unwrap();
+        assert_eq!(calculation_rows(&app, id).unwrap(), [1, 2, 3]);
         let p = crate::dialogs::calculation_params(&app, json!({"field": "n", "expression": "n * 10"})).unwrap();
         assert_eq!(p, json!({"table": id, "rows": [[1, 3]], "field": "n", "expression": "n * 10"}));
 
+        app.session.table_standalone = None;
+        let error = calculation_rows(&app, id).unwrap_err();
+        assert_eq!(error, "The table's selected rows aren't shown. Open the table to calculate them, or clear its selection.");
+        assert_eq!(crate::dialogs::calculation_params(&app, json!({"field": "n", "expression": "n * 10"})).unwrap_err(), error);
+
         app.table.select_table_rows(&table, &[], "new");
+        assert!(calculation_rows(&app, id).unwrap().is_empty());
         let p = crate::dialogs::calculation_params(&app, json!({"field": "n", "expression": "n * 10"})).unwrap();
         assert_eq!(p, json!({"table": id, "field": "n", "expression": "n * 10"}));
     }
