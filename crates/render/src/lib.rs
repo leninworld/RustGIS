@@ -14769,6 +14769,14 @@ pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, Str
     }
 }
 
+/// A map drawn as pixels, not recorded, placed on a recording for a drawing; refused when the
+/// recording can't be allocated, as an export too large to draw.
+fn pixels_on_recording(pixmap: &Pixmap) -> Result<Canvas, String> {
+    let mut c = Canvas::try_recording(pixmap.width(), pixmap.height()).ok_or_else(|| "the map is too large to draw".to_string())?;
+    c.draw_pixmap(0, 0, pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Ok(c)
+}
+
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
 fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
     let (r, allocation_failed) = with_fallible_render_canvas(|| render_complete_recorded(map, view, failed_source));
@@ -14779,13 +14787,7 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     refuse_incomplete(map, (&r.partial, &r.pending_in_place), "drawing")?;
     let mut pm = match r.recorded {
         Some(c) => c,
-        None => {
-            // Not recorded: its pixels, placed on a recording.
-            let mut c =
-                Canvas::recording(r.pixmap.width(), r.pixmap.height()).ok_or_else(|| "could not allocate the drawing".to_string())?;
-            c.draw_pixmap(0, 0, r.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            c
-        }
+        None => pixels_on_recording(&r.pixmap)?,
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
@@ -19654,6 +19656,18 @@ mod tests {
         let result = render_drawing_inner(&mut map, &view, &mut failed_source);
         crate::canvas::FAIL_SIDE.set(None);
         assert_eq!(result.err().as_deref(), Some("the map is too large to draw"));
+    }
+
+    /// A drawing whose map came back as pixels refuses, rather than aborts, when the recording
+    /// it places them on can't be allocated.
+    #[test]
+    fn a_vector_map_export_refuses_a_failed_pixel_fallback() {
+        let pixmap = Pixmap::new(40, 30).unwrap();
+        crate::canvas::FAIL_SIDE.set(Some((40, 30)));
+        let refused = pixels_on_recording(&pixmap).err();
+        crate::canvas::FAIL_SIDE.set(None);
+        assert_eq!(refused.as_deref(), Some("the map is too large to draw"));
+        assert!(pixels_on_recording(&pixmap).is_ok_and(|c| c.is_recording()));
     }
 
     /// A sprite that failed to allocate keeps its key in the cache, so a layer picture records

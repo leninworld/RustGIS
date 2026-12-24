@@ -243,21 +243,48 @@ mod tests {
         assert!(write_rgba_compatible(&mut out, 7, 3, |line| line.fill(9)).is_ok());
     }
 
+    /// A PNG's chunks after its signature, each checked against its CRC, through IEND.
+    fn chunks_of(png: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert_eq!(png.get(..8), Some(&b"\x89PNG\r\n\x1a\n"[..]));
+        let (mut rest, mut chunks) = (&png[8..], Vec::new());
+        loop {
+            let length = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (kind, data) = (<[u8; 4]>::try_from(&rest[4..8]).unwrap(), &rest[8..8 + length]);
+            let mut crc = Crc::new();
+            crc.update(&kind);
+            crc.update(data);
+            assert_eq!(rest[8 + length..12 + length], crc.sum().to_be_bytes(), "CRC of {kind:?}");
+            chunks.push((kind, data.to_vec()));
+            rest = &rest[12 + length..];
+            if &kind == b"IEND" {
+                assert!(rest.is_empty(), "bytes after IEND");
+                return chunks;
+            }
+        }
+    }
+
+    /// Split image data is the unsplit stream cut in order into chunks no longer than the limit,
+    /// with valid CRCs, including when the limit divides the stream exactly.
     #[test]
     fn a_compatible_png_splits_large_image_data_chunks() {
-        let mut out = Vec::new();
-        write_rgba_compatible_with_chunk_len(&mut out, 20, 10, &mut |line| line.fill(9), 7).unwrap();
-        let mut png = out.get(8..).unwrap_or_default();
-        let mut lengths = Vec::new();
-        while png.len() >= 12 {
-            let length = u32::from_be_bytes(png[..4].try_into().unwrap()) as usize;
-            if png.get(4..8) == Some(b"IDAT") {
-                lengths.push(length);
-            }
-            png = png.get(12 + length..).unwrap_or_default();
+        let fill = |line: &mut [u8]| line.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 7 % 251) as u8);
+        let mut whole = Vec::new();
+        write_rgba_compatible(&mut whole, 20, 10, fill).unwrap();
+        let whole = chunks_of(&whole);
+        let stream: Vec<u8> = whole.iter().filter(|(k, _)| k == b"IDAT").flat_map(|(_, d)| d.clone()).collect();
+        assert_eq!(whole.iter().filter(|(k, _)| k == b"IDAT").count(), 1);
+        let exact = (2..stream.len()).find(|&n| stream.len().is_multiple_of(n) && stream.len() / n > 1).unwrap();
+        for most in [7, exact] {
+            let mut out = Vec::new();
+            write_rgba_compatible_with_chunk_len(&mut out, 20, 10, &mut { fill }, most).unwrap();
+            let chunks = chunks_of(&out);
+            let data: Vec<&Vec<u8>> = chunks.iter().filter(|(k, _)| k == b"IDAT").map(|(_, d)| d).collect();
+            assert_eq!(data.len(), stream.len().div_ceil(most), "chunk limit {most}");
+            assert!(data.iter().all(|d| !d.is_empty() && d.len() <= most), "chunk limit {most}");
+            assert_eq!(data.into_iter().flatten().copied().collect::<Vec<u8>>(), stream, "chunk limit {most}");
+            let kinds = |c: &[([u8; 4], Vec<u8>)]| c.iter().map(|(k, _)| *k).filter(|k| k != b"IDAT").collect::<Vec<_>>();
+            assert_eq!(kinds(&chunks), kinds(&whole));
         }
-        assert!(lengths.len() > 1, "IDAT chunk lengths: {lengths:?}");
-        assert!(lengths.iter().all(|length| *length <= 7), "IDAT chunk lengths: {lengths:?}");
     }
 
     /// A picture past its limit is refused as its file passes it, the rows after that never asked
