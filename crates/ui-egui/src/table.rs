@@ -1405,8 +1405,8 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                     take(cell, text, None);
                     for &c in &shown {
                         let mut text = None;
+                        let editing = app.table.editing.as_ref().is_some_and(|e| e.fid == oid && e.col == c);
                         let (_, cell) = row.col(|ui| {
-                            let editing = app.table.editing.as_ref().is_some_and(|e| e.fid == oid && e.col == c);
                             if editing {
                                 if let Some(e) = app.table.editing.as_mut() {
                                     drawn = true;
@@ -1448,9 +1448,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     txt.color(t.text)
                                 };
                                 let resp = ui.add(egui::Label::new(txt).sense(Sense::click()).truncate());
-                                if resp.double_clicked() {
-                                    by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel);
-                                } else if resp.clicked() {
+                                if resp.clicked() && !resp.double_clicked() {
                                     clicked = Some(clicked_rows(ui.input(|i| i.modifiers), at, r));
                                 }
                                 text = Some(resp);
@@ -1459,7 +1457,12 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                 }
                             }
                         });
+                        // A double-click opens the editor from anywhere in the cell, not only on its text.
+                        let double_clicked = cell.double_clicked() || text.as_ref().is_some_and(|t| t.double_clicked());
                         take(cell, text, Some(c));
+                        if double_clicked && !editing {
+                            by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel);
+                        }
                     }
                     if row.response().clicked() {
                         clicked = Some(clicked_rows(row.response().ctx.input(|i| i.modifiers), at, r));
@@ -2853,6 +2856,83 @@ mod tests {
         h.state_mut().run("edit.enable", json!({"on": false})).unwrap();
         h.run_steps(2);
         assert!(h.get_by_label("Delete selected rows").accesskit_node().is_disabled(), "editing is off");
+    }
+
+    /// Add Field, Calculate Field and Select By Attributes, opened from the table's toolbar, open with
+    /// the cursor in their text box, and a refused one gives it back: typing and Delete act on that
+    /// box, and the row selected in the table behind stays (#5544, #5618).
+    #[test]
+    fn the_dialogs_of_the_toolbar_take_what_is_typed_and_delete_from_the_table() {
+        // What is refused: an expression that doesn't read, and a field name already there.
+        for (button, ok, refused) in
+            [("Select By Attributes", "Apply", "nosuch"), ("Add field", "Add", "name"), ("Calculate field", "Calculate", "nosuch")]
+        {
+            let (mut app, id) = places();
+            app.session.table_layer = Some(id);
+            let mut h = window(app);
+            let left = |h: &Window| h.state().session.map().layer(id).unwrap().dataset.features.len();
+            let typed = |h: &Window| if ok == "Add" { h.state().dialogs.a.clone() } else { h.state().dialogs.text.clone() };
+            h.get_by_label("Alpha").click();
+            h.run_steps(3);
+            // The ribbon, drawn before the table, has a Select By Attributes too.
+            h.get_all_by_label(button).last().unwrap().click();
+            h.run_steps(3);
+            h.event(egui::Event::Text("area".into()));
+            h.run_steps(2);
+            assert_eq!(typed(&h), "area", "{button}: what is typed first");
+            // Delete takes the letter after the cursor, not the row.
+            key(&mut h, egui::Key::Home);
+            key(&mut h, egui::Key::Delete);
+            assert_eq!((typed(&h).as_str(), left(&h)), ("rea", 4), "{button}: Delete");
+
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run_steps(2);
+            h.event(egui::Event::Text(refused.into()));
+            h.run_steps(2);
+            // Select By Attributes' Selection Type, picked meanwhile.
+            h.state_mut().dialogs.mode = "add";
+            h.get_by_role_and_label(egui::accesskit::Role::Button, ok).click();
+            h.run_steps(3);
+            assert!(h.state().dialogs.error.is_some(), "{button}: refused");
+            key(&mut h, egui::Key::Home);
+            key(&mut h, egui::Key::Delete);
+            assert_eq!((typed(&h).as_str(), left(&h)), (&refused[1..], 4), "{button}: Delete once refused");
+            assert_eq!(h.state().dialogs.mode, "add", "{button}: the Selection Type stays");
+        }
+
+        // Add Field and Calculate Field from a standalone table's toolbar go through `open_on_table`.
+        for (button, ok, refused) in [("Add field", "Add", "name"), ("Calculate field", "Calculate", "nosuch")] {
+            let (mut app, _) = places();
+            let added =
+                app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nEcho\nFoxtrot\nGolf\nHotel\n"})).unwrap();
+            let table = added["id"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap();
+            app.session.table_layer = None;
+            app.session.table_standalone = Some(table);
+            let mut h = window(app);
+            let left = |h: &Window| h.state().session.project.table(table).unwrap().dataset.features.len();
+            let typed = |h: &Window| if ok == "Add" { h.state().dialogs.a.clone() } else { h.state().dialogs.text.clone() };
+            h.get_by_label("Echo").click();
+            h.run_steps(3);
+            h.get_all_by_label(button).last().unwrap().click();
+            h.run_steps(3);
+            h.event(egui::Event::Text("area".into()));
+            h.run_steps(2);
+            assert_eq!(typed(&h), "area", "standalone {button}: what is typed first");
+            key(&mut h, egui::Key::Home);
+            key(&mut h, egui::Key::Delete);
+            assert_eq!((typed(&h).as_str(), left(&h)), ("rea", 4), "standalone {button}: Delete");
+
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run_steps(2);
+            h.event(egui::Event::Text(refused.into()));
+            h.run_steps(2);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, ok).click();
+            h.run_steps(3);
+            assert!(h.state().dialogs.error.is_some(), "standalone {button}: refused");
+            key(&mut h, egui::Key::Home);
+            key(&mut h, egui::Key::Delete);
+            assert_eq!((typed(&h).as_str(), left(&h)), (&refused[1..], 4), "standalone {button}: Delete once refused");
+        }
     }
 
     /// The table's Delete goes by its layer, whichever is picked in Layers (#5405): a layer read in
@@ -4322,6 +4402,54 @@ mod tests {
         }
         // The view survives the frames, and the table drew only the shown columns.
         assert_eq!(h.state().table.views.get(&ViewKey::Layer(instance)).map(|v| v.shown(&fields)), Some(shown));
+    }
+
+    /// A double-click opens a cell's editor from anywhere in the cell, not only on its text.
+    /// The Feature ID column is no field: a double-click there selects the row, nothing to edit.
+    #[test]
+    fn a_double_click_in_the_empty_part_of_a_cell_opens_its_editor() {
+        let (app, id) = places();
+        let mut h = window(app);
+        let (col, value, oid) = {
+            let ds = &h.state().session.map().layer(id).unwrap().dataset;
+            let col = ds.field_index("Rank").expect("Rank is shown");
+            (col, ds.value(0, col).to_string(), ds.features.row(0).unwrap().id())
+        };
+        // The first row's Rank text: the cell's empty space is right of it.
+        let rank = h
+            .query_all_by_label(&value)
+            .map(|n| n.rect())
+            .min_by(|a, b| (a.min.y, a.min.x).partial_cmp(&(b.min.y, b.min.x)).unwrap_or(std::cmp::Ordering::Equal))
+            .expect("the cell is drawn");
+        let empty = egui::pos2(rank.right() + 24.0, rank.center().y);
+        let double_click = |h: &mut Window, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            h.run_steps(2);
+        };
+        double_click(&mut h, empty);
+        assert_eq!(
+            h.state().table.editing.as_ref().map(|e| (e.fid, e.col)),
+            Some((oid, col)),
+            "a double-click in the empty part of the cell edits its field"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().table.editing.is_none(), "Escape leaves the editor");
+
+        // The Feature ID column has no field to edit: its empty space opens no editor.
+        let head = h.get_by_label("Feature ID").rect();
+        double_click(&mut h, egui::pos2(head.center().x, rank.center().y));
+        assert!(h.state().table.editing.is_none(), "the Feature ID column stays read-only");
     }
 
     /// A date typed another way is refused with the form that works, which is then taken.
