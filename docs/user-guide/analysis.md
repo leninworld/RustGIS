@@ -237,8 +237,9 @@ The `edit.*` commands take the table as `"table"` (its name or id) instead of `"
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
 `"rows"`, which deletes them. `edit.calculateField` also accepts optional `"rows"` in that same
-number-and-run form; omitted or null `"rows"` calculates the table's selected rows, or every row
-when none is selected. As for a layer, a notice says when a field can't hold a value whole
+number-and-run form; omitted or null `"rows"` calculates every row. The attribute-table dialog
+sends its view's selected rows explicitly, or omits `"rows"` when none are selected. As for a
+layer, a notice says when a field can't hold a value whole
 (a fraction in a whole-number field), and when an attribute names no field. A new row's
 attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
 refused. When two keys reach the same field, a notice names the key left out.

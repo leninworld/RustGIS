@@ -132,9 +132,9 @@ pub(crate) fn shown_table_selection(app: &RustGisApp) -> Option<(u32, &[usize])>
 }
 
 /// Standalone table `id`'s selected source rows while they still fit its current row storage.
-pub(crate) fn selected_table_rows(app: &RustGisApp, id: u32) -> Option<&[usize]> {
-    let table = app.session.project.table(id)?;
-    Some(table_rows(&app.table.table_selection, table))
+pub(crate) fn selected_table_rows<'a>(state: &'a TableState, session: &rustgis_engine::Session, id: u32) -> Option<&'a [usize]> {
+    let table = session.project.table(id)?;
+    Some(table_rows(&state.table_selection, table))
 }
 
 /// Why standalone table `id`'s rows can't be deleted by number now: an edit of it is still to
@@ -175,11 +175,10 @@ fn rows_param(rows: &[usize]) -> Option<Value> {
     Some(Value::Array(out))
 }
 
-/// Calculate Field's optional `"rows"` for the standalone table it names. Empty lets the command
-/// use an engine selection or every row. The selected indexes are source row numbers even when
-/// the view is sorted or filtered.
+/// Calculate Field's optional `"rows"` for the standalone table it names. Empty means every row.
+/// The selected indexes are source row numbers even when the view is sorted or filtered.
 pub(crate) fn calculation_rows_param(app: &RustGisApp, id: u32) -> Result<Option<Value>, String> {
-    let rows = selected_table_rows(app, id).ok_or("no such table")?;
+    let rows = selected_table_rows(&app.table, &app.session, id).ok_or("no such table")?;
     if rows.is_empty() {
         return Ok(None);
     }

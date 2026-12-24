@@ -558,7 +558,7 @@ impl Dialogs {
 }
 
 /// Calculate Field's command parameters, including the standalone table view's selected source
-/// rows when it has any. Omitted rows let the command use an engine selection or every row.
+/// rows when it has any. Omitted rows mean every row.
 pub(crate) fn calculation_params(app: &RustGisApp, p: Value) -> Result<Value, String> {
     let mut p = app.dialogs.on_field(&app.session, p)?;
     if let Some((_, id)) = app.dialogs.table
@@ -1159,7 +1159,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 // rows the edit would be refused for (#2837); a standalone table has none.
                 let layer = app.dialogs.field_target(&app.session);
                 let selected = match app.dialogs.table {
-                    Some((_, id)) => crate::table::selected_table_rows(app, id).unwrap_or(&[]),
+                    Some((_, id)) => crate::table::selected_table_rows(&app.table, &app.session, id).unwrap_or(&[]),
                     None => layer.map_or(&[][..], |l| &l.selection[..]),
                 };
                 let design = layer.map(|l| &l.design);
