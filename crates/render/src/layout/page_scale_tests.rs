@@ -87,6 +87,22 @@ fn a_map_frame_allocation_failure_is_a_page_error() {
 }
 
 #[test]
+fn a_map_frame_allocation_failure_says_it_is_too_large() {
+    let mut map = Map::new("Map");
+    let camera = rustgis_map::Camera {
+        center: rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(0.0, 0.0)),
+        res: 100.0,
+        bearing: 0.0,
+        pitch: 0.0,
+    };
+    crate::canvas::FAIL_SIDE.set(Some((64, 64)));
+    let failed = frame_map(&mut map, camera, 64.0, 64.0, 1.0);
+    crate::canvas::FAIL_SIDE.set(None);
+    assert_eq!(failed.err().as_deref(), Some("the map frame is too large to draw"));
+    assert!(frame_map(&mut map, camera, 64.0, 64.0, 1.0).is_ok());
+}
+
+#[test]
 fn a_page_past_the_side_limit_says_the_dpi_it_is_drawn_at() {
     let layout = Layout::new("Strip", 5000.0, 20.0);
     let (w, h, _) = page_geometry(&layout, 150.0);

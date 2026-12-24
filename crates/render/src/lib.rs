@@ -15182,7 +15182,7 @@ pub(crate) fn draw_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32
 mod tests {
 
     #[test]
-    fn a_failed_layer_target_stops_a_fallible_layout_render_after_it_is_placed() {
+    fn a_marked_layer_target_is_incomplete_in_a_fallible_render() {
         let (drawn, failed) = with_fallible_render_canvas(|| {
             let mut map = Canvas::new(8, 8).unwrap();
             let mut target = Canvas::new(8, 8).unwrap();

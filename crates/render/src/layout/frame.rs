@@ -16,7 +16,10 @@ pub fn frame_map(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp
     let result =
         frame_canvas(map, &view, false, (&mut false, &mut false), over, &mut failed_source, &mut allocation_failed, &Env::default());
     match result {
-        Ok(canvas) => revisions.finish(map, failed_source, canvas.map(Canvas::into_pixmap), "could not draw the map frame"),
+        Ok(canvas) => {
+            let why = if allocation_failed { "the map frame is too large to draw" } else { "could not draw the map frame" };
+            revisions.finish(map, failed_source, canvas.map(Canvas::into_pixmap), why)
+        }
         Err(why) => revisions.finish(map, failed_source, None, &why),
     }
 }
@@ -47,6 +50,7 @@ pub fn frame_labels(
     });
     match drawn? {
         Some(_) => Ok((census, camera, (w, h))),
+        None if allocation_failed => Err("the map frame is too large to draw".into()),
         None => Err("the frame could not be drawn".into()),
     }
 }

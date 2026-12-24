@@ -1300,7 +1300,7 @@ fn halo_seed(cover: &[f32], w: usize, h: usize, x: usize, y: usize) -> bool {
 /// from each pixel to the nearest seed pixel ([`halo_seed`]) is exact (a squared Euclidean
 /// distance transform, Felzenszwalb and Huttenlocher), so the work grows with the mask's area,
 /// not with the halo's width.
-/// Its buffers, about 24 bytes a pixel of the mask, are reserved without aborting: `None` when one
+/// Its buffers, about 16 bytes a pixel of the mask, are reserved without aborting: `None` when one
 /// can't be allocated.
 fn spread(mask: &Pixmap, r: f32) -> Option<Vec<f32>> {
     const FAR: f64 = 1e20;
