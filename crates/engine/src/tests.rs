@@ -36961,6 +36961,21 @@ fn time_bind_field_parameter_type_is_checked() {
     assert!(s.run("time.bind", &json!({"field": Value::Null})).is_ok());
 }
 
+#[test]
+fn symbology_field_parameter_type_is_checked() {
+    for bad in [json!(5), json!(true)] {
+        let mut s = timed_events();
+        let refused = format!("[error.invalid-parameter] field must be text, not {bad}");
+        assert_eq!(s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": bad})).unwrap_err(), refused);
+        assert_eq!(
+            s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": bad, "expression": "1"})).unwrap_err(),
+            refused
+        );
+    }
+    let mut s = timed_events();
+    assert!(s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": Value::Null})).is_ok());
+}
+
 fn shown(s: &Session) -> Vec<String> {
     let l = s.map().layer_by_name("Events").unwrap();
     let fi = l.dataset.field_index("name").unwrap();
