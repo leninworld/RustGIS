@@ -641,6 +641,9 @@ public addresses. Native fetchers filter the resolved IPs before connecting,
 using the supplying document's actual connection reach. Native requests refuse
 link-local and unspecified addresses, including those represented by IPv4-mapped IPv6
 addresses or the well-known NAT64 prefix. Public IPv4 destinations under that prefix can pass.
+Native fetchers keep the resolver's local/public reach order. Within each reach, they try allowed
+IPv4 addresses before allowed IPv6 addresses; IPv6-only answers, including NAT64-synthesized
+answers, keep their resolver order.
 Document redirects also change the base for relative references.
 IPv4 decoding covers mapped addresses and the well-known `64:ff9b::/96` prefix. It does not
 inspect destinations behind 6to4 tunnels or custom translation gateways, including the

@@ -3618,7 +3618,9 @@ mod native {
     /// Applies the same IP boundary to every native connection, including a new lookup after
     /// DNS changes. Document requests keep their inherited public or local ceiling,
     /// and forbidden addresses never leave the resolver. Plugin/POST agents narrow
-    /// this further to internet addresses only.
+    /// this further to internet addresses only. The resolver's reach order is kept, and within
+    /// each reach IPv4 comes first so a stalled IPv6 TLS handshake cannot use the request's whole
+    /// limit. IPv6-only answers, including NAT64 `64:ff9b::` answers, keep their order.
     #[derive(Debug)]
     struct CheckedResolver<R> {
         inner: R,
@@ -3638,8 +3640,15 @@ mod native {
             let ceiling = if self.public_only { Reach::Public } else { Reach::Local };
             let all = self.inner.resolve(uri, config, timeout)?;
             let mut kept = self.empty();
-            for a in all.iter().filter(|a| crate::address::ip_reach(a.ip()).within(ceiling)) {
-                kept.push(*a);
+            let first_reach = all.iter().map(|a| crate::address::ip_reach(a.ip())).find(|reach| reach.within(ceiling));
+            if let Some(first_reach) = first_reach {
+                let other_reach = if first_reach == Reach::Public { Reach::Local } else { Reach::Public };
+                for (reach, v4) in [(first_reach, true), (first_reach, false), (other_reach, true), (other_reach, false)] {
+                    for a in all.iter().filter(|a| reach.within(ceiling) && crate::address::ip_reach(a.ip()) == reach && a.is_ipv4() == v4)
+                    {
+                        kept.push(*a);
+                    }
+                }
             }
             if kept.is_empty() {
                 let host = uri.host().unwrap_or_default();
@@ -3693,6 +3702,45 @@ mod native {
                 }
             }
         }
+    }
+
+    /// A dual-stack answer tries IPv4 first without changing either family's resolver order.
+    /// This fixture opens no sockets.
+    #[cfg(test)]
+    #[test]
+    fn mixed_dns_destinations_try_ipv4_before_ipv6() {
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        #[derive(Debug)]
+        struct Answer(&'static [&'static str]);
+        impl Resolver for Answer {
+            fn resolve(
+                &self,
+                _: &ureq::http::Uri,
+                _: &ureq::config::Config,
+                _: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut all = self.empty();
+                for address in self.0 {
+                    all.push(address.parse().unwrap());
+                }
+                Ok(all)
+            }
+        }
+        let uri = "http://mixed-dns.example/".parse().unwrap();
+        let config = config_builder(std::time::Duration::from_secs(1)).build();
+        let answer = &["[2001:db8::1]:80", "203.0.113.1:80", "[2001:db8::2]:80", "203.0.113.2:80"];
+        let kept = CheckedResolver { inner: Answer(answer), public_only: true }.resolve(&uri, &config, Default::default()).unwrap();
+        let expected: Vec<std::net::SocketAddr> = ["203.0.113.1:80", "203.0.113.2:80", "[2001:db8::1]:80", "[2001:db8::2]:80"]
+            .into_iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        assert_eq!(kept.iter().copied().collect::<Vec<_>>(), expected);
+
+        let answer = &["[2001:db8::1]:80", "192.168.1.5:80", "203.0.113.1:80"];
+        let kept = CheckedResolver { inner: Answer(answer), public_only: false }.resolve(&uri, &config, Default::default()).unwrap();
+        let expected: Vec<std::net::SocketAddr> =
+            ["203.0.113.1:80", "[2001:db8::1]:80", "192.168.1.5:80"].into_iter().map(|address| address.parse().unwrap()).collect();
+        assert_eq!(kept.iter().copied().collect::<Vec<_>>(), expected);
     }
 
     thread_local! {
