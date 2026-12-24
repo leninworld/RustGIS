@@ -2902,9 +2902,9 @@ fn calculation_scratch(ds: &Dataset, text: &str, below: u64) -> rustgis_data::Re
 
 /// Sets a field from an expression, on a layer's selected rows or all of them. A standalone
 /// table uses explicit `rows`, or all rows when `rows` is absent or null. Desktop table
-/// calculations use the read worker with progress and Cancel;
-/// landing refuses changed input instead of recalculating on the frame. Layer edits retain the
-/// existing synchronous path so their editing rules and per-feature undo changes run together.
+/// calculations use the read worker with progress and Cancel; landing refuses changed input
+/// instead of recalculating on the frame. Layer edits retain the existing synchronous path so
+/// their editing rules and per-feature undo changes run together.
 fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     if let Some(result) = land_table_edit(s, p, "edit.calculateField") {
         return result;
