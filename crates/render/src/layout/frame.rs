@@ -646,7 +646,8 @@ pub fn unshaped_reason(map: &Map, layer: &str, filter: Option<&str>) -> String {
 /// `pending` is set when some of its tiles, or a read of its streamed layers or rasters, were
 /// still on their way (in the browser, which doesn't wait for them); `cut` when its credits
 /// don't fit in it ([`finish_frame`]). Exports refuse incomplete in-place rasters;
-/// previews retain their drawing notices and pending status.
+/// previews retain their drawing notices and pending status. `allocation_failed` marks an
+/// `Ok(None)` refused because a canvas could not be allocated.
 pub(super) fn frame_canvas(
     map: &mut Map,
     view: &View,

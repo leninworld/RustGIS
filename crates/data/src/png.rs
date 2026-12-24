@@ -11,6 +11,7 @@ use crate::capped::{Limit, write_pieces};
 
 /// The bytes of a pixel: red, green, blue and alpha, 8 bits each.
 const PIXEL: usize = 4;
+const MAX_CHUNK_LEN: usize = 0x7fff_ffff;
 
 /// Writes an 8-bit RGBA picture of `width` × `height` pixels to `out` as a PNG. `row` is asked
 /// for each row in turn from the top, and fills it with its pixels' red, green, blue and alpha,
@@ -48,13 +49,23 @@ pub fn write_rgba<W: Write + ?Sized>(out: &mut W, width: u32, height: u32, mut r
 
 /// Writes the same PNG bytes as the default `png` encoder used by tiny-skia, asking for one row
 /// at a time and allocating each row and the compressed output fallibly. Unlike [`write_rgba`],
-/// this buffers the compressed image so it can write the single IDAT chunk that encoder writes,
+/// this buffers the compressed image so it can write the IDAT chunks that encoder writes,
 /// and does not stop for Cancel, as that encoder does not.
 pub fn write_rgba_compatible<W: Write + ?Sized>(
     out: &mut W,
     width: u32,
     height: u32,
     mut row: impl FnMut(&mut [u8]),
+) -> std::io::Result<()> {
+    write_rgba_compatible_with_chunk_len(out, width, height, &mut row, MAX_CHUNK_LEN)
+}
+
+fn write_rgba_compatible_with_chunk_len<W: Write + ?Sized>(
+    out: &mut W,
+    width: u32,
+    height: u32,
+    row: &mut impl FnMut(&mut [u8]),
+    chunk_len: usize,
 ) -> std::io::Result<()> {
     let bytes = usize::try_from(width)
         .ok()
@@ -80,8 +91,19 @@ pub fn write_rgba_compatible<W: Write + ?Sized>(
         std::mem::swap(&mut line, &mut above);
     }
     let compressed = data.finish()?.into_inner();
-    chunk(out, b"IDAT", &compressed)?;
+    image_data_chunks(out, &compressed, chunk_len)?;
     chunk(out, b"IEND", &[])
+}
+
+/// Writes `data` in PNG image-data chunks no longer than `most`.
+fn image_data_chunks<W: Write + ?Sized>(out: &mut W, data: &[u8], most: usize) -> std::io::Result<()> {
+    if most == 0 || most > MAX_CHUNK_LEN {
+        return Err(Error::from(ErrorKind::InvalidInput));
+    }
+    for data in data.chunks(most) {
+        chunk(out, b"IDAT", data)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -104,7 +126,10 @@ fn zeroed(len: usize) -> std::io::Result<Vec<u8>> {
 
 /// A chunk: its length, its four-letter kind, `data`, and the CRC-32 of the kind and the data.
 fn chunk<W: Write + ?Sized>(out: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
-    let length = u32::try_from(data.len()).map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+    if data.len() > MAX_CHUNK_LEN {
+        return Err(Error::from(ErrorKind::InvalidInput));
+    }
+    let length = data.len() as u32;
     out.write_all(&length.to_be_bytes())?;
     out.write_all(kind)?;
     write_pieces(out, data)?;
@@ -216,6 +241,23 @@ mod tests {
         assert_eq!(result.map_err(|e| e.kind()), Err(ErrorKind::OutOfMemory));
         let mut out = Vec::new();
         assert!(write_rgba_compatible(&mut out, 7, 3, |line| line.fill(9)).is_ok());
+    }
+
+    #[test]
+    fn a_compatible_png_splits_large_image_data_chunks() {
+        let mut out = Vec::new();
+        write_rgba_compatible_with_chunk_len(&mut out, 20, 10, &mut |line| line.fill(9), 7).unwrap();
+        let mut png = out.get(8..).unwrap_or_default();
+        let mut lengths = Vec::new();
+        while png.len() >= 12 {
+            let length = u32::from_be_bytes(png[..4].try_into().unwrap()) as usize;
+            if png.get(4..8) == Some(b"IDAT") {
+                lengths.push(length);
+            }
+            png = png.get(12 + length..).unwrap_or_default();
+        }
+        assert!(lengths.len() > 1, "IDAT chunk lengths: {lengths:?}");
+        assert!(lengths.iter().all(|length| *length <= 7), "IDAT chunk lengths: {lengths:?}");
     }
 
     /// A picture past its limit is refused as its file passes it, the rows after that never asked
