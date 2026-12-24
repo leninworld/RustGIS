@@ -309,10 +309,14 @@ impl Canvas {
         op.apply(&mut self.pixels().as_mut(), 0);
     }
 
-    /// What a recording canvas kept, everything drawn placed; `None` if it doesn't record or if a
-    /// recorded picture failed to allocate.
+    /// What a recording canvas kept, everything drawn placed; `None` if it doesn't record, if a
+    /// recorded picture failed to allocate, or if a picture drawn on it was marked as not allocated
+    /// ([`Canvas::allocation_failed`]).
     pub fn into_drawing(mut self) -> Option<Drawing> {
         self.flush();
+        if self.alloc_failed {
+            return None;
+        }
         self.rec.filter(|r| !r.alloc_failed).map(|r| r.drawing)
     }
 
@@ -1078,5 +1082,18 @@ mod tests {
         FAIL_SIDE.set(None);
         parent.place(child, Transform::identity(), 1.0, Blend::Normal, None);
         assert!(parent.into_drawing().is_none());
+    }
+
+    /// A pixel child marked as not allocated, placed on a recording, leaves the recording
+    /// incomplete: its drawing is refused, not returned without the child's missing part.
+    #[test]
+    fn a_recording_given_a_marked_pixel_child_is_incomplete() {
+        let mut parent = Canvas::recording(40, 30).unwrap();
+        let mut child = Canvas::new(40, 30).unwrap();
+        child.mark_allocation_failed();
+        parent.place(child, Transform::identity(), 1.0, Blend::Normal, None);
+        assert!(parent.allocation_failed());
+        assert!(parent.into_drawing().is_none());
+        assert!(Canvas::recording(40, 30).unwrap().into_drawing().is_some());
     }
 }

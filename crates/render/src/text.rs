@@ -1300,14 +1300,25 @@ fn halo_seed(cover: &[f32], w: usize, h: usize, x: usize, y: usize) -> bool {
 /// from each pixel to the nearest seed pixel ([`halo_seed`]) is exact (a squared Euclidean
 /// distance transform, Felzenszwalb and Huttenlocher), so the work grows with the mask's area,
 /// not with the halo's width.
-fn spread(mask: &Pixmap, r: f32) -> Vec<f32> {
+/// Its buffers, about 24 bytes a pixel of the mask, are reserved without aborting: `None` when one
+/// can't be allocated.
+fn spread(mask: &Pixmap, r: f32) -> Option<Vec<f32>> {
     const FAR: f64 = 1e20;
+    #[cfg(test)]
+    if SPREAD_FAILS.get() {
+        return None;
+    }
     let (w, h) = (mask.width() as usize, mask.height() as usize);
-    let cover: Vec<f32> = mask.pixels().iter().map(|p| f32::from(p.alpha()) / 255.0).collect();
-    let mut d: Vec<f64> = (0..w * h).map(|i| if halo_seed(&cover, w, h, i % w, i / w) { 0.0 } else { FAR }).collect();
-    let mut edt = Edt::default();
+    let n = w.checked_mul(h)?;
+    let mut cover: Vec<f32> = reserved(n)?;
+    cover.extend(mask.pixels().iter().map(|p| f32::from(p.alpha()) / 255.0));
+    let mut d: Vec<f64> = reserved(n)?;
+    d.extend((0..n).map(|i| if halo_seed(&cover, w, h, i % w, i / w) { 0.0 } else { FAR }));
+    // Room for the longest line, columns and rows alike, so no run grows a buffer.
+    let mut edt = Edt::with_room(w.max(h))?;
     // Down each column, then along each row.
-    let mut col = vec![FAR; h];
+    let mut col: Vec<f64> = reserved(h)?;
+    col.resize(h, FAR);
     for x in 0..w {
         for (y, c) in col.iter_mut().enumerate() {
             *c = d.get(y * w + x).copied().unwrap_or(FAR);
@@ -1324,7 +1335,22 @@ fn spread(mask: &Pixmap, r: f32) -> Vec<f32> {
             row.copy_from_slice(done);
         }
     }
-    cover.iter().zip(&d).map(|(&c, &d2)| c.max((r + 0.5 - d2.sqrt() as f32).clamp(0.0, 1.0))).collect()
+    let mut out: Vec<f32> = reserved(n)?;
+    out.extend(cover.iter().zip(&d).map(|(&c, &d2)| c.max((r + 0.5 - d2.sqrt() as f32).clamp(0.0, 1.0))));
+    Some(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`spread`] fails, as when its buffers can't be allocated.
+    static SPREAD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An empty vector with room for `n` items, reserved without aborting.
+fn reserved<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    Some(v)
 }
 
 /// The one-dimensional squared distance transform (the lower envelope of parabolas), its buffers
@@ -1337,6 +1363,11 @@ struct Edt {
 }
 
 impl Edt {
+    /// One whose buffers have room for lines up to `n` long, reserved without aborting.
+    fn with_room(n: usize) -> Option<Edt> {
+        Some(Edt { v: reserved(n.max(1))?, z: reserved(n.checked_add(1)?)?, out: reserved(n)? })
+    }
+
     /// For each `q`, the least `(q - p)² + f[p]` over `p`.
     fn run(&mut self, f: &[f64]) -> &[f64] {
         let n = f.len();
@@ -1729,7 +1760,11 @@ fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, 
         pm.mark_allocation_failed();
         return;
     }
-    let (w, cover) = (mask.width() as usize, spread(mask.pixmap(), r));
+    let Some(cover) = spread(mask.pixmap(), r) else {
+        pm.mark_allocation_failed();
+        return;
+    };
+    let w = mask.width() as usize;
     for (i, c) in cover.into_iter().enumerate() {
         blend_on(pm, x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, color, c);
     }
@@ -1806,6 +1841,20 @@ mod spread_tests {
         assert!(canvas.allocation_failed());
     }
 
+    /// The halo's spread buffers are reserved without aborting: when they can't be allocated after
+    /// the mask was, the canvas is marked.
+    #[test]
+    fn halo_spread_allocation_failure_marks_its_canvas_incomplete() {
+        let mut canvas = Canvas::new(100, 100).unwrap();
+        SPREAD_FAILS.set(true);
+        spread_halo(&mut canvas, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
+        SPREAD_FAILS.set(false);
+        assert!(canvas.allocation_failed());
+        let mut drawn = Canvas::new(100, 100).unwrap();
+        spread_halo(&mut drawn, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
+        assert!(!drawn.allocation_failed());
+    }
+
     /// A mask with letter-like strokes: solid and partly covered pixels, and empty rows and columns.
     fn mask(w: u32, h: u32) -> Pixmap {
         let mut pm = Pixmap::new(w, h).unwrap();
@@ -1842,14 +1891,14 @@ mod spread_tests {
     fn the_spread_is_the_direct_reading() {
         let m = mask(32, 22);
         for r in [0.3, 0.6, 1.0, 2.3, 4.5, 7.0, 40.0] {
-            let (fast, direct) = (spread(&m, r), spread_direct(&m, r));
+            let (fast, direct) = (spread(&m, r).unwrap(), spread_direct(&m, r));
             let worst = fast.iter().zip(&direct).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst < 1e-4, "r {r}: off by {worst}");
         }
         // An empty mask (no letters) spreads nothing, and a mask of one row or column works.
-        assert!(spread(&Pixmap::new(9, 7).unwrap(), 3.0).iter().all(|&c| c == 0.0));
+        assert!(spread(&Pixmap::new(9, 7).unwrap(), 3.0).unwrap().iter().all(|&c| c == 0.0));
         let line = mask(32, 1);
-        assert_eq!(spread(&line, 2.0).len(), 32);
+        assert_eq!(spread(&line, 2.0).unwrap().len(), 32);
     }
 
     /// Strokes thinner than a pixel (such as 4 pt text at 72 dpi on macOS and Windows, #3711)
@@ -1879,26 +1928,26 @@ mod spread_tests {
         // both centred and split stems keep the same halo width.
         let split_pm = with_pixels(24, 12, &[(10, 4, 50), (11, 4, 50), (10, 5, 56), (11, 5, 56), (10, 6, 52), (11, 6, 52)]);
         assert_eq!(seeds_of(&split_pm), vec![(11, 4), (11, 5), (11, 6)]);
-        let centred = spread(&with_pixels(24, 12, &[(10, 4, 100), (10, 5, 112), (10, 6, 104)]), 4.0);
-        let split = spread(&split_pm, 4.0);
+        let centred = spread(&with_pixels(24, 12, &[(10, 4, 100), (10, 5, 112), (10, 6, 104)]), 4.0).unwrap();
+        let split = spread(&split_pm, 4.0).unwrap();
         let ((cl, cr), (sl, sr)) = (span(&centred, 24, 5), span(&split, 24, 5));
         assert_eq!(cr - cl, sr - sl);
         // Horizontal bar of total coverage 0.39..0.44 px split across rows 5 and 6 seeds row 6 alone.
         let bar_pm = with_pixels(24, 16, &[(9, 5, 50), (9, 6, 50), (10, 5, 56), (10, 6, 56), (11, 5, 52), (11, 6, 52)]);
         assert_eq!(seeds_of(&bar_pm), vec![(9, 6), (10, 6), (11, 6)]);
-        let bar = spread(&bar_pm, 4.0);
+        let bar = spread(&bar_pm, 4.0).unwrap();
         let col: Vec<f32> = (0..16).map(|y| bar[y * 24 + 10]).collect();
         assert_eq!(col.iter().rposition(|&c| c >= 0.5).unwrap() - col.iter().position(|&c| c >= 0.5).unwrap(), cr - cl);
         // A dot split equally across 2 × 2 pixels keeps one seed pixel, like a centred dot.
         let dot_split_pm = with_pixels(20, 20, &[(10, 10, 25), (11, 10, 25), (10, 11, 25), (11, 11, 25)]);
         assert_eq!(seeds_of(&dot_split_pm), vec![(11, 11)]);
-        let dot_centred = spread(&with_pixels(20, 20, &[(10, 10, 100)]), 4.0);
-        let dot_split = spread(&dot_split_pm, 4.0);
+        let dot_centred = spread(&with_pixels(20, 20, &[(10, 10, 100)]), 4.0).unwrap();
+        let dot_split = spread(&dot_split_pm, 4.0).unwrap();
         assert_eq!(span(&dot_centred, 20, 10).1 - span(&dot_centred, 20, 10).0, span(&dot_split, 20, 11).1 - span(&dot_split, 20, 11).0);
         // 1-pixel, non-monotone noisy 2-pixel, 2-pixel corner, and 5-pixel radial soft outer
         // fringes around `>= 0.5` strokes add no seed beyond `cover >= 0.5`.
-        let bare = spread(&with_pixels(20, 20, &[(10, 10, 255)]), 3.0);
-        let fringed = spread(&with_pixels(20, 20, &[(10, 10, 255), (11, 10, 110), (9, 10, 80), (10, 9, 110), (11, 9, 90)]), 3.0);
+        let bare = spread(&with_pixels(20, 20, &[(10, 10, 255)]), 3.0).unwrap();
+        let fringed = spread(&with_pixels(20, 20, &[(10, 10, 255), (11, 10, 110), (9, 10, 80), (10, 9, 110), (11, 9, 90)]), 3.0).unwrap();
         assert_eq!(bare, fringed);
         let mut solid_stem = Vec::new();
         let mut noisy_fringe = Vec::new();
@@ -1920,7 +1969,7 @@ mod spread_tests {
         }
         let (hard_box_pm, soft_box_pm) = (with_pixels(24, 20, &hard_box), with_pixels(24, 20, &soft_box));
         assert_eq!(seeds_of(&soft_box_pm), seeds_of(&hard_box_pm));
-        assert_eq!(span(&spread(&soft_box_pm, 4.0), 24, 10), span(&spread(&hard_box_pm, 4.0), 24, 10));
+        assert_eq!(span(&spread(&soft_box_pm, 4.0).unwrap(), 24, 10), span(&spread(&hard_box_pm, 4.0).unwrap(), 24, 10));
         let mut soft_disc = Pixmap::new(28, 28).unwrap();
         for y in 0..28u32 {
             for x in 0..28u32 {
