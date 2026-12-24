@@ -929,7 +929,16 @@ fn slanted_glyph(pm: &mut Canvas, og: &ab_glyph::OutlinedGlyph, base: f32, color
     let left = shift(bb.min.x, bb.max.y).min(shift(bb.min.x, bb.min.y)).floor();
     let right = shift(bb.max.x, bb.min.y).max(shift(bb.max.x, bb.max.y)).ceil() + 1.0;
     let (w, h) = ((right - left).max(0.0) as usize + 1, bb.height().max(0.0).ceil() as usize + 1);
-    let Some(mut acc) = w.checked_mul(h).filter(|n| *n <= MAX_SLANTED_PIXELS).map(|n| vec![0.0f32; n]) else { return };
+    let Some(n) = w.checked_mul(h).filter(|n| *n <= MAX_SLANTED_PIXELS) else { return };
+    #[cfg(test)]
+    let acc = if SLANTED_GLYPH_FAILS.get() { None } else { reserved::<f32>(n) };
+    #[cfg(not(test))]
+    let acc = reserved::<f32>(n);
+    let Some(mut acc) = acc else {
+        pm.mark_allocation_failed();
+        return;
+    };
+    acc.resize(n, 0.0);
     og.draw(|gx, gy, cov| {
         let s = shift(bb.min.x + gx as f32, bb.min.y + gy as f32);
         let (ix, frac) = (s.floor(), s - s.floor());
@@ -1344,6 +1353,8 @@ fn spread(mask: &Pixmap, r: f32) -> Option<Vec<f32>> {
 thread_local! {
     /// Test hook: [`spread`] fails, as when its buffers can't be allocated.
     static SPREAD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: [`slanted_glyph`] fails to reserve its coverage buffer.
+    static SLANTED_GLYPH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// An empty vector with room for `n` items, reserved without aborting.
@@ -1853,6 +1864,22 @@ mod spread_tests {
         let mut drawn = Canvas::new(100, 100).unwrap();
         spread_halo(&mut drawn, [10.0, 10.0, 20.0, 20.0], 10.0, 2.0, Rgba::rgb(0, 0, 0), |_, _| {});
         assert!(!drawn.allocation_failed());
+    }
+
+    /// A synthetic italic's coverage buffer is reserved without aborting: when it can't be
+    /// allocated, the canvas is marked; otherwise the italic draws.
+    #[test]
+    fn slanted_glyph_allocation_failure_marks_its_canvas_incomplete() {
+        let face = Face { italic: true, ..Face::default() };
+        let mut canvas = Canvas::new(100, 100).unwrap();
+        SLANTED_GLYPH_FAILS.set(true);
+        styled_at(&mut canvas, "Italic", 4.0, 50.0, 24.0, Rgba::rgb(0, 0, 0), face, 0.0);
+        SLANTED_GLYPH_FAILS.set(false);
+        assert!(canvas.allocation_failed());
+        let mut drawn = Canvas::new(100, 100).unwrap();
+        styled_at(&mut drawn, "Italic", 4.0, 50.0, 24.0, Rgba::rgb(0, 0, 0), face, 0.0);
+        assert!(!drawn.allocation_failed());
+        assert!(drawn.pixmap().pixels().iter().any(|p| p.alpha() > 0));
     }
 
     /// A mask with letter-like strokes: solid and partly covered pixels, and empty rows and columns.

@@ -48,7 +48,8 @@ pub fn write_rgba<W: Write + ?Sized>(out: &mut W, width: u32, height: u32, mut r
 
 /// Writes the same PNG bytes as the default `png` encoder used by tiny-skia, asking for one row
 /// at a time and allocating each row and the compressed output fallibly. Unlike [`write_rgba`],
-/// this buffers the compressed image so it can write the single IDAT chunk that encoder writes.
+/// this buffers the compressed image so it can write the single IDAT chunk that encoder writes,
+/// and does not stop for Cancel, as that encoder does not.
 pub fn write_rgba_compatible<W: Write + ?Sized>(
     out: &mut W,
     width: u32,
@@ -72,7 +73,6 @@ pub fn write_rgba_compatible<W: Write + ?Sized>(
     let compressed_limit = Limit::none();
     let mut data = ZlibEncoder::new(compressed_limit.buffer(), Compression::default());
     for _ in 0..height {
-        crate::progress::check().map_err(|e| Error::other(e.to_string()))?;
         row(&mut line);
         let kind = filter(&line, &above, &mut best, &mut tried, &[2, 1, 3, 4], true);
         data.write_all(&[kind])?;
